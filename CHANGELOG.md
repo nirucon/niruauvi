@@ -1,0 +1,21 @@
+# Changelog
+
+## 0.1.0 (2026-12-10)
+
+- First release. NIRUAUVI, the NIRUX audio visualiser, and its shared
+  service: one capture of the default sink's monitor (PulseAudio simple API
+  on PipeWire's pulse server, loaded at run time) serves every consumer over
+  a Unix socket in `$XDG_RUNTIME_DIR/niruauvi/`. The first consumer starts
+  it; it leaves three seconds after the last one.
+- Analysis: two FFT sizes (4096 for the bass, 1024 above 400 Hz), log
+  frequency bands, auto sensitivity with a noise floor, RMS and peak levels
+  per channel, a scope picture that stands still on a steady tone.
+- Silence costs nothing: one silent frame, then no frames and no wake-ups in
+  the consumers; the capture reads 100 ms (after 3 s) and 250 ms (after
+  30 s) fragments until sound returns.
+- Styles: bars, stereo mirror, scope, radial and Noir (one calm line for the
+  lock screen), in NIRUX theme colours, in an X11 window (CPU drawn, shared
+  memory) or a terminal (kitty graphics where the terminal answers for
+  them, as NIRUTERM and kitty do; text in eighths, halves and braille
+  otherwise).
+- `niruauvi levels [--json]`, `niruauvi daemon`, docs/PROTOCOL.md.

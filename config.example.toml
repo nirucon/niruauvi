@@ -1,0 +1,23 @@
+# NIRUAUVI settings: ~/.config/niruauvi/config.toml. Every key is optional.
+# Colours follow the NIRUX theme; there is nothing to set for them.
+
+# The style at the first start: bars, mirror, scope, radial or noir.
+# Later starts open the style picked last (keys 1 to 5, s or Tab).
+style = "bars"
+
+# Pictures per second while music plays (10 to 240). In silence nothing is
+# drawn at all.
+fps = 60
+
+# Frequency bands per channel (8 to 256) and their range in Hz.
+bands = 64
+low_hz = 40
+high_hz = 16000
+
+# Peak caps above the bars.
+peaks = true
+
+# In a terminal: auto (pictures through the kitty graphics protocol when the
+# terminal answers for it, as NIRUTERM and kitty do; text otherwise), kitty
+# or text.
+terminal = "auto"

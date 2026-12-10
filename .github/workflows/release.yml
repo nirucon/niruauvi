@@ -1,0 +1,34 @@
+name: Release
+# A glibc build on the oldest supported runner: NIRUAUVI loads the
+# PulseAudio client library with dlopen, which a static musl binary cannot.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Identity
+        run: test "$(target/release/niruauvi --version | awk '{print $NF}')" = "${GITHUB_REF_NAME#v}"
+      - run: sh tests/cli-smoke.sh target/release/niruauvi
+      - name: Record the glibc requirement
+        run: objdump -T target/release/niruauvi | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -3
+      - run: |
+          mkdir -p dist
+          cp target/release/niruauvi assets/niruauvi.desktop assets/niruauvi.svg dist/
+          cd dist && sha256sum niruauvi niruauvi.desktop niruauvi.svg > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          make_latest: true
+          files: |
+            dist/niruauvi
+            dist/niruauvi.desktop
+            dist/niruauvi.svg
+            dist/SHA256SUMS

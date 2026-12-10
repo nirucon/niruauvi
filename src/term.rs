@@ -1,0 +1,687 @@
+//! The terminal: pictures through the kitty graphics protocol where the
+//! terminal answers for it (NIRUTERM, kitty), else text: bars in eighths of
+//! a cell, the stereo mirror in halves, the scope in braille dots, all in
+//! the theme's 24-bit colours. Only changed cells are written, inside a
+//! synchronized update, so nothing tears or flickers.
+
+use crate::config::{self, Config};
+use crate::engine::{monotonic_ns, Engine};
+use crate::render::{self, mix, Colors, Pixels, Style};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+static SIG_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    let fd = SIG_PIPE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = sig as u8;
+        // SAFETY: write(2) is async-signal-safe.
+        unsafe { libc::write(fd, &b as *const u8 as *const libc::c_void, 1) };
+    }
+}
+
+struct Raw {
+    saved: Option<libc::termios>,
+}
+
+impl Raw {
+    fn enter() -> Raw {
+        // SAFETY: termios calls on stdin with valid pointers.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) != 0 {
+                return Raw { saved: None };
+            }
+            let saved = t;
+            libc::cfmakeraw(&mut t);
+            // Keep output processing so "\n" still returns the carriage.
+            t.c_oflag |= libc::OPOST;
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+            Raw { saved: Some(saved) }
+        }
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        if let Some(t) = self.saved {
+            // SAFETY: restoring what tcgetattr returned.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Size {
+    cols: usize,
+    rows: usize,
+    xpx: usize,
+    ypx: usize,
+}
+
+fn size() -> Size {
+    // SAFETY: TIOCGWINSZ into a valid winsize.
+    let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+    unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut w) };
+    Size {
+        cols: (w.ws_col as usize).max(10),
+        rows: (w.ws_row as usize).max(4),
+        xpx: w.ws_xpixel as usize,
+        ypx: w.ws_ypixel as usize,
+    }
+}
+
+/// Ask the terminal whether it shows kitty graphics: a query image, then
+/// a device attributes request every terminal answers. An "OK" for the
+/// image before that answer means yes.
+fn kitty_supported() -> bool {
+    let mut out = io::stdout();
+    let _ = out.write_all(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    let _ = out.flush();
+    let mut got = Vec::new();
+    let until = Instant::now() + Duration::from_millis(300);
+    let mut stdin = io::stdin();
+    while Instant::now() < until {
+        let mut p = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, left.max(1)) } <= 0 {
+            break;
+        }
+        let mut b = [0u8; 256];
+        match stdin.read(&mut b) {
+            Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+            _ => break,
+        }
+        // The device attributes answer ends with 'c'.
+        if got.windows(2).any(|w| w[0] == b'[' && w[1] == b'?')
+            && got.iter().rev().any(|b| *b == b'c')
+        {
+            break;
+        }
+    }
+    let s = String::from_utf8_lossy(&got);
+    s.contains("i=31;OK")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    ch: char,
+    fg: u32,
+}
+
+const BLANK: Cell = Cell { ch: ' ', fg: 0 };
+const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+struct Grid {
+    cols: usize,
+    rows: usize,
+    cells: Vec<Cell>,
+}
+
+impl Grid {
+    fn new(cols: usize, rows: usize) -> Grid {
+        Grid {
+            cols,
+            rows,
+            cells: vec![BLANK; cols * rows],
+        }
+    }
+
+    fn set(&mut self, x: usize, y: usize, c: Cell) {
+        if x < self.cols && y < self.rows {
+            self.cells[y * self.cols + x] = c;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cells.fill(BLANK);
+    }
+}
+
+/// Resample `v` to `n` values (the max of each span, so peaks survive).
+fn resample(v: &[f32], n: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if v.is_empty() || n == 0 {
+        out.resize(n, 0.0);
+        return;
+    }
+    for i in 0..n {
+        let a = i * v.len() / n;
+        let b = ((i + 1) * v.len() / n).max(a + 1).min(v.len());
+        out.push(v[a..b].iter().cloned().fold(0.0, f32::max));
+    }
+}
+
+fn text_bars(
+    g: &mut Grid,
+    l: &[f32],
+    r: &[f32],
+    pl: &[f32],
+    pr: &[f32],
+    c: &Colors,
+    peaks: bool,
+    scratch: &mut [Vec<f32>; 2],
+) {
+    let cols = g.cols;
+    let rows = g.rows;
+    let n = if cols >= l.len() * 2 {
+        l.len()
+    } else {
+        cols / 2
+    }
+    .max(1);
+    let both: Vec<f32> = l.iter().zip(r).map(|(a, b)| a.max(*b)).collect();
+    let pk: Vec<f32> = pl.iter().zip(pr).map(|(a, b)| a.max(*b)).collect();
+    resample(&both, n, &mut scratch[0]);
+    resample(&pk, n, &mut scratch[1]);
+    let slot = cols as f32 / n as f32;
+    let width = ((slot * 0.7).round() as usize).max(1);
+    let total = rows * 8;
+    for i in 0..n {
+        let x0 = (i as f32 * slot + (slot - width as f32) * 0.5) as usize;
+        let e = (scratch[0][i] * total as f32).round() as usize;
+        for row in 0..rows {
+            let y = rows - 1 - row;
+            let filled = e.saturating_sub(row * 8).min(8);
+            if filled == 0 {
+                continue;
+            }
+            let fg = mix(c.low, c.high, (row as f32 + 0.5) / rows as f32);
+            for x in x0..x0 + width {
+                g.set(
+                    x,
+                    y,
+                    Cell {
+                        ch: EIGHTHS[filled],
+                        fg,
+                    },
+                );
+            }
+        }
+        if peaks {
+            let p = (scratch[1][i] * total as f32) as usize;
+            let prow = p / 8;
+            if p > e + 8 && prow < rows {
+                for x in x0..x0 + width {
+                    g.set(
+                        x,
+                        rows - 1 - prow,
+                        Cell {
+                            ch: '▔', fg: c.fg
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn text_mirror(g: &mut Grid, l: &[f32], r: &[f32], c: &Colors, scratch: &mut [Vec<f32>; 2]) {
+    let cols = g.cols;
+    let rows = g.rows;
+    let half = cols / 2;
+    let n = (half / 2).max(1).min(l.len());
+    resample(l, n, &mut scratch[0]);
+    resample(r, n, &mut scratch[1]);
+    let slot = half as f32 / n as f32;
+    let mid = rows / 2;
+    // Up from the middle in eighths; down in halves (no upper eighths exist).
+    let up_rows = mid;
+    let down_rows = rows - mid;
+    for side in 0..2 {
+        for i in 0..n {
+            let v = scratch[side][i];
+            let off = (i as f32 * slot) as usize;
+            let x = if side == 0 {
+                half.saturating_sub(off + 1)
+            } else {
+                half + off
+            };
+            let e = (v * (up_rows * 8) as f32).round() as usize;
+            for row in 0..up_rows {
+                let filled = e.saturating_sub(row * 8).min(8);
+                if filled > 0 {
+                    let fg = mix(c.low, c.high, row as f32 / up_rows as f32);
+                    g.set(
+                        x,
+                        mid - 1 - row,
+                        Cell {
+                            ch: EIGHTHS[filled],
+                            fg,
+                        },
+                    );
+                }
+            }
+            let d = (v * (down_rows * 2) as f32).round() as usize;
+            for row in 0..down_rows {
+                let filled = d.saturating_sub(row * 2).min(2);
+                if filled > 0 {
+                    let fg = mix(c.low, c.high, row as f32 / down_rows as f32);
+                    let ch = if filled == 2 { '█' } else { '▀' };
+                    g.set(
+                        x,
+                        mid + row,
+                        Cell {
+                            ch,
+                            fg: mix(fg, c.bg, 0.25),
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn text_scope(g: &mut Grid, wl: &[f32], wr: &[f32], gain: f32, c: &Colors) {
+    let (cols, rows) = (g.cols, g.rows);
+    let (dw, dh) = (cols * 2, rows * 4);
+    let mut dots = vec![0u8; cols * rows];
+    let mut owner = vec![0u8; cols * rows];
+    const BIT: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+    for (ch, wave) in [(1u8, wr), (2u8, wl)] {
+        if wave.len() < 2 {
+            continue;
+        }
+        let pt = |i: usize| {
+            let x = i * (dw - 1) / (wave.len() - 1);
+            let y = ((0.5 - wave[i] * gain * 0.45) * (dh - 1) as f32)
+                .round()
+                .clamp(0.0, (dh - 1) as f32) as usize;
+            (x, y)
+        };
+        let mut prev = pt(0);
+        for i in 1..wave.len() {
+            let q = pt(i);
+            // Every dot between the two points.
+            let steps = prev.0.abs_diff(q.0).max(prev.1.abs_diff(q.1)).max(1);
+            for s in 0..=steps {
+                let x = prev.0 as f32 + (q.0 as f32 - prev.0 as f32) * s as f32 / steps as f32;
+                let y = prev.1 as f32 + (q.1 as f32 - prev.1 as f32) * s as f32 / steps as f32;
+                let (x, y) = (x.round() as usize, y.round() as usize);
+                let k = (y / 4) * cols + x / 2;
+                if k < dots.len() {
+                    dots[k] |= BIT[x % 2][y % 4];
+                    owner[k] = ch;
+                }
+            }
+            prev = q;
+        }
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let k = y * cols + x;
+            if dots[k] != 0 {
+                let fg = if owner[k] == 2 { c.high } else { c.accent };
+                let ch = char::from_u32(0x2800 + dots[k] as u32).unwrap_or(' ');
+                g.set(x, y, Cell { ch, fg });
+            }
+        }
+    }
+}
+
+fn text_noir(g: &mut Grid, l: &[f32], r: &[f32], c: &Colors, scratch: &mut [Vec<f32>; 2]) {
+    // One calm line of braille dots.
+    let (cols, rows) = (g.cols, g.rows);
+    let both: Vec<f32> = l.iter().zip(r).map(|(a, b)| a.max(*b)).collect();
+    resample(&both, cols * 2, &mut scratch[0]);
+    let dh = rows * 4;
+    let mut dots = vec![0u8; cols * rows];
+    const BIT: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+    let mut prev: Option<usize> = None;
+    for x in 0..cols * 2 {
+        let y = ((1.0 - scratch[0][x] * 0.8 - 0.1) * (dh - 1) as f32) as usize;
+        let (a, b) = match prev {
+            Some(p) => (p.min(y), p.max(y)),
+            None => (y, y),
+        };
+        for yy in a..=b {
+            let k = (yy / 4) * cols + x / 2;
+            if k < dots.len() {
+                dots[k] |= BIT[x % 2][yy % 4];
+            }
+        }
+        prev = Some(y);
+    }
+    let fg = mix(c.bg, c.fg, 0.8);
+    for k in 0..dots.len() {
+        if dots[k] != 0 {
+            let ch = char::from_u32(0x2800 + dots[k] as u32).unwrap_or(' ');
+            g.set(k % cols, k / cols, Cell { ch, fg });
+        }
+    }
+}
+
+fn base64(data: &[u8], out: &mut String) {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+}
+
+pub fn run(cfg: &Config) -> Result<(), String> {
+    let mut stdout = io::stdout();
+    let raw = Raw::enter();
+    let kitty = match cfg.terminal.as_str() {
+        "kitty" => true,
+        "text" => false,
+        _ => kitty_supported(),
+    };
+    let mut cfg = cfg.clone();
+    if kitty {
+        // Pictures through a file per frame: 30 per second is plenty.
+        cfg.fps = cfg.fps.min(30);
+    }
+    let mut engine = Engine::new(&cfg, cfg.style);
+    let mut p = [0i32; 2];
+    // SAFETY: pipe2 into a valid array; handlers only write one byte.
+    unsafe {
+        libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK);
+        SIG_PIPE.store(p[1], Ordering::Relaxed);
+        for s in [libc::SIGWINCH, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(s, on_signal as *const () as libc::sighandler_t);
+        }
+    }
+    let theme = nirukit::theme::load(None);
+    let tp = &theme.palette;
+    let colors = Colors::from_theme(tp.background, tp.foreground, tp.muted, tp.accent, tp.border);
+    let _ = stdout.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J");
+    let _ = stdout.flush();
+    let mut sz = size();
+    let mut grid = Grid::new(sz.cols, sz.rows);
+    let mut shown = Grid::new(sz.cols, sz.rows);
+    let mut first = true;
+    let mut pixels = Pixels::new(1, 1);
+    let mut rgb: Vec<u8> = Vec::new();
+    let mut out = String::with_capacity(64 * 1024);
+    let mut scratch: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    // Terminals read t=t files only from a temporary folder.
+    let shm_dir = if std::path::Path::new("/dev/shm").is_dir() {
+        std::path::PathBuf::from("/dev/shm")
+    } else {
+        std::env::temp_dir()
+    };
+    let mut quit = false;
+    let mut redraw = true;
+    let mut frame_no = 0u64;
+    while !quit {
+        if redraw {
+            redraw = false;
+            engine.step();
+            let view = engine.view(1.0);
+            out.clear();
+            out.push_str("\x1b[?2026h");
+            if kitty {
+                // Half the cell resolution: the terminal scales it up smoothly.
+                let cw = if sz.xpx > 0 { sz.xpx / sz.cols } else { 9 };
+                let ch = if sz.ypx > 0 { sz.ypx / sz.rows } else { 18 };
+                let mut w = (sz.cols * cw / 2).max(32) as i32;
+                let mut h = (sz.rows * ch / 2).max(16) as i32;
+                let k = (640.0 / w as f32).min(400.0 / h as f32).min(1.0);
+                w = (w as f32 * k) as i32;
+                h = (h as f32 * k) as i32;
+                pixels.resize(w, h);
+                let v = crate::render::View {
+                    scale: (w as f32 / 640.0).max(0.5),
+                    ..view
+                };
+                render::draw(&mut pixels, engine.style, &v, &colors);
+                rgb.clear();
+                for px in &pixels.px {
+                    rgb.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
+                }
+                // A file the terminal reads and deletes (t=t). The name holds
+                // the protocol's marker so terminals accept it.
+                frame_no += 1;
+                let path = shm_dir.join(format!(
+                    "niruauvi-tty-graphics-protocol-{}-{}.rgb",
+                    std::process::id(),
+                    frame_no % 4
+                ));
+                if std::fs::write(&path, &rgb).is_ok() {
+                    let mut b64 = String::new();
+                    base64(path.to_string_lossy().as_bytes(), &mut b64);
+                    out.push_str(&format!(
+                        "\x1b[H\x1b_Ga=T,f=24,t=t,s={w},v={h},i=7,p=1,c={},r={},q=2,C=1;{b64}\x1b\\",
+                        sz.cols, sz.rows
+                    ));
+                }
+            } else {
+                grid.clear();
+                match engine.style {
+                    Style::Bars | Style::Radial => text_bars(
+                        &mut grid,
+                        view.left,
+                        view.right,
+                        view.peaks_left,
+                        view.peaks_right,
+                        &colors,
+                        view.peaks,
+                        &mut scratch,
+                    ),
+                    Style::Mirror => {
+                        text_mirror(&mut grid, view.left, view.right, &colors, &mut scratch)
+                    }
+                    Style::Scope => text_scope(
+                        &mut grid,
+                        view.wave_left,
+                        view.wave_right,
+                        view.wave_gain,
+                        &colors,
+                    ),
+                    Style::Noir => {
+                        text_noir(&mut grid, view.left, view.right, &colors, &mut scratch)
+                    }
+                }
+                let mut fg = u32::MAX;
+                for y in 0..grid.rows {
+                    let mut at: Option<usize> = None;
+                    for x in 0..grid.cols {
+                        let c = grid.cells[y * grid.cols + x];
+                        if !first && c == shown.cells[y * grid.cols + x] {
+                            continue;
+                        }
+                        if at != Some(x) {
+                            out.push_str(&format!("\x1b[{};{}H", y + 1, x + 1));
+                        }
+                        if c.ch != ' ' && c.fg != fg {
+                            fg = c.fg;
+                            out.push_str(&format!(
+                                "\x1b[38;2;{};{};{}m",
+                                (fg >> 16) & 0xff,
+                                (fg >> 8) & 0xff,
+                                fg & 0xff
+                            ));
+                        }
+                        out.push(c.ch);
+                        at = Some(x + 1);
+                    }
+                }
+                std::mem::swap(&mut grid, &mut shown);
+                first = false;
+            }
+            if let Some(s) = engine.status.as_ref() {
+                out.push_str(&format!("\x1b[{};1H\x1b[0m{}\x1b[K", sz.rows, s));
+                first = true;
+            }
+            out.push_str("\x1b[?2026l");
+            let _ = stdout.write_all(out.as_bytes());
+            let _ = stdout.flush();
+            engine.traced(monotonic_ns());
+        }
+        let mut fds = vec![
+            libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: p[0],
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: engine.fd().unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout = engine
+            .next_tick()
+            .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1)
+            .unwrap_or(-1);
+        // SAFETY: valid pollfd array.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if fds[1].revents != 0 {
+            let mut b = [0u8; 16];
+            // SAFETY: reading our pipe.
+            let n = unsafe { libc::read(p[0], b.as_mut_ptr() as *mut libc::c_void, 16) };
+            for s in &b[..n.max(0) as usize] {
+                if *s as i32 == libc::SIGWINCH {
+                    sz = size();
+                    grid = Grid::new(sz.cols, sz.rows);
+                    shown = Grid::new(sz.cols, sz.rows);
+                    first = true;
+                    let _ = stdout.write_all(b"\x1b[2J");
+                    redraw = true;
+                } else {
+                    quit = true;
+                }
+            }
+        }
+        if fds[0].revents != 0 {
+            let mut b = [0u8; 64];
+            let n = io::stdin().read(&mut b).unwrap_or(0);
+            if n == 0 && fds[0].revents & libc::POLLHUP != 0 {
+                quit = true;
+            }
+            let mut i = 0;
+            while i < n {
+                let k = b[i];
+                i += 1;
+                let style = match k {
+                    b'q' | 3 => {
+                        quit = true;
+                        None
+                    }
+                    0x1b if i >= n => {
+                        quit = true;
+                        None
+                    }
+                    0x1b => {
+                        // An arrow key: ESC [ C / ESC [ D.
+                        let s = match b.get(i + 1) {
+                            Some(b'C') => Some(engine.style.next()),
+                            Some(b'D') => Some(engine.style.prev()),
+                            _ => None,
+                        };
+                        i = n;
+                        s
+                    }
+                    b's' | b'\t' => Some(engine.style.next()),
+                    b'S' => Some(engine.style.prev()),
+                    b'1'..=b'5' => Some(Style::ALL[(k - b'1') as usize]),
+                    b'c' => {
+                        engine.peaks = !engine.peaks;
+                        redraw = true;
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(s) = style {
+                    engine.set_style(s);
+                    config::remember(s);
+                    first = true;
+                    let _ = stdout.write_all(b"\x1b[2J");
+                    redraw = true;
+                }
+            }
+        }
+        if fds[2].revents != 0 && engine.readable() {
+            redraw = true;
+        }
+        if engine.next_tick().is_some_and(|t| Instant::now() >= t) {
+            engine.tick();
+            redraw = true;
+        }
+    }
+    let mut tail = String::from("\x1b[0m\x1b[?25h");
+    if kitty {
+        tail.push_str("\x1b_Ga=d,d=I,i=7,q=2\x1b\\");
+    }
+    tail.push_str("\x1b[?1049l");
+    let _ = stdout.write_all(tail.as_bytes());
+    let _ = stdout.flush();
+    drop(raw);
+    let _ = stdout.as_raw_fd();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn colors() -> Colors {
+        Colors::from_theme(0x0f0f10, 0xe5e5e5, 0xa8a8a8, 0x5a5a60, 0x2a2a2d)
+    }
+
+    #[test]
+    fn bars_use_eighths() {
+        let mut g = Grid::new(20, 4);
+        let mut s = [Vec::new(), Vec::new()];
+        let v = vec![1.0, 0.5, 0.0625, 0.0, 0.25, 0.75, 1.0, 0.1, 0.3, 0.9];
+        text_bars(&mut g, &v, &v, &v, &v, &colors(), true, &mut s);
+        assert_eq!(g.cells[3 * 20].ch, '█');
+        assert!(g.cells.iter().any(|c| EIGHTHS[1..8].contains(&c.ch)));
+    }
+
+    #[test]
+    fn the_scope_draws_braille() {
+        let mut g = Grid::new(40, 8);
+        let w: Vec<f32> = (0..128).map(|i| (i as f32 * 0.2).sin()).collect();
+        text_scope(&mut g, &w, &w, 1.0, &colors());
+        let n = g
+            .cells
+            .iter()
+            .filter(|c| ('\u{2800}'..='\u{28ff}').contains(&c.ch))
+            .count();
+        assert!(n > 40, "{n}");
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        let mut s = String::new();
+        base64(b"/tmp/x", &mut s);
+        assert_eq!(s, "L3RtcC94");
+        s.clear();
+        base64(b"ab", &mut s);
+        assert_eq!(s, "YWI=");
+    }
+
+    #[test]
+    fn resample_keeps_peaks() {
+        let mut o = Vec::new();
+        resample(&[0.0, 1.0, 0.0, 0.0], 2, &mut o);
+        assert_eq!(o, vec![1.0, 0.0]);
+    }
+}

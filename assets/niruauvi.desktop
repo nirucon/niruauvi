@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NIRUAUVI
+GenericName=Audio visualiser
+Comment=See what the desktop plays: spectrum, stereo mirror, scope, radial and Noir
+Exec=niruauvi --window
+TryExec=niruauvi
+Icon=niruauvi
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=visualizer;visualiser;spectrum;cava;audio;music;
+StartupWMClass=niruauvi

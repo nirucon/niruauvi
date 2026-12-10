@@ -1,0 +1,29 @@
+[package]
+name = "niruauvi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "The NIRUX audio visualiser: spectrum, stereo mirror, scope, radial and Noir, in a window or a terminal"
+repository = "https://github.com/nirucon/niruauvi"
+
+[workspace]
+members = [".", "core"]
+
+[dependencies]
+niruauvi-core = { path = "core", version = "0.1.0" }
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.7.0" }
+x11rb = { version = "0.13", features = ["shm"] }
+libc = "0.2"
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

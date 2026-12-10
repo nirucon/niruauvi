@@ -1,0 +1,16 @@
+[package]
+name = "niruauvi-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Audio capture, analysis and the shared frame service of NIRUAUVI"
+repository = "https://github.com/nirucon/niruauvi"
+
+[features]
+default = ["service"]
+service = ["dep:realfft"]
+
+[dependencies]
+libc = "0.2"
+realfft = { version = "3", optional = true }
