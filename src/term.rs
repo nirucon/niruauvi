@@ -427,6 +427,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
     while !quit {
         if redraw {
             redraw = false;
+            let started = monotonic_ns();
             engine.step();
             let view = engine.view(1.0);
             out.clear();
@@ -527,7 +528,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             out.push_str("\x1b[?2026l");
             let _ = stdout.write_all(out.as_bytes());
             let _ = stdout.flush();
-            engine.traced(monotonic_ns());
+            engine.traced(started, monotonic_ns());
         }
         let mut fds = vec![
             libc::pollfd {

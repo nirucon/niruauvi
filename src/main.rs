@@ -21,7 +21,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: niruauvi [--window | --terminal] [--style STYLE] [--fps N]
+const USAGE: &str = "Usage: niruauvi [--window | --terminal] [--style STYLE] [--fps N] [--size WxH]
        niruauvi levels [--json]
        niruauvi daemon [--detach] [--verbose]
        niruauvi --version | --help
@@ -33,6 +33,7 @@ const USAGE: &str = "Usage: niruauvi [--window | --terminal] [--style STYLE] [--
                    has them, as NIRUTERM and kitty do; text otherwise)
   --style STYLE    bars, mirror, scope, radial or noir
   --fps N          pictures per second while music plays (default 60)
+  --size WxH       the window's size (default 900x420)
   levels           print the left and right levels once a second (with
                    --json one JSON object per line) until stopped
   daemon           the shared service (started on demand by every consumer,
@@ -97,6 +98,20 @@ fn main() -> ExitCode {
                     Some(n) if (10..=240).contains(&n) => cfg.fps = n as u8,
                     _ => {
                         eprintln!("niruauvi: --fps takes 10 to 240");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--size" => {
+                i += 1;
+                let parsed = args.get(i).and_then(|s| {
+                    let (w, h) = s.split_once('x')?;
+                    Some((w.parse::<u16>().ok()?, h.parse::<u16>().ok()?))
+                });
+                match parsed {
+                    Some((w, h)) if w >= 64 && h >= 64 => cfg.size = Some((w, h)),
+                    _ => {
+                        eprintln!("niruauvi: --size takes WIDTHxHEIGHT, for example 1280x720");
                         return ExitCode::from(2);
                     }
                 }

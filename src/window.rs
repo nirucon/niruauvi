@@ -125,10 +125,11 @@ impl App for Win {
     fn prepare(&mut self, _text: &mut Text, theme: &Theme) {
         let p = &theme.palette;
         self.colors = Colors::from_theme(p.background, p.foreground, p.muted, p.accent, p.border);
+        let started = monotonic_ns();
         self.engine.step();
         let view = self.engine.view(look::scale());
         draw(&mut self.pixels, self.engine.style, &view, &self.colors);
-        self.engine.traced(monotonic_ns());
+        self.engine.traced(started, monotonic_ns());
     }
 
     fn key(&mut self, k: &KeyEv) -> Redraw {
@@ -253,7 +254,7 @@ pub fn run(cfg: &Config, started: Instant) -> Result<(), String> {
     let opts = nirukit::shell::Opts {
         title: "NIRUAUVI",
         class: "niruauvi\0Niruauvi",
-        size: (900, 420),
+        size: cfg.size.unwrap_or((900, 420)),
         pos: (0, 0),
         min: (200, 120),
         kind: nirukit::x::Kind::Normal,

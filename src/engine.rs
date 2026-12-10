@@ -227,9 +227,10 @@ impl Engine {
     }
 
     /// Note a picture for `NIRUAUVI_FRAMES`: when it was drawn, the capture
-    /// time of the audio it shows (CLOCK_MONOTONIC ns), silence and the
-    /// tallest bar drawn.
-    pub fn traced(&mut self, drawn_ns: u64) {
+    /// time of the audio it shows (CLOCK_MONOTONIC ns), silence, the
+    /// tallest bar drawn, how long the drawing took (microseconds, from
+    /// `started_ns`) and every bar's height (left, then right).
+    pub fn traced(&mut self, started_ns: u64, drawn_ns: u64) {
         if let Some(f) = self.trace.as_mut() {
             let mx = self
                 .left
@@ -237,11 +238,17 @@ impl Engine {
                 .iter()
                 .chain(&self.right.shown)
                 .fold(0.0f32, |a, v| a.max(*v));
-            let _ = writeln!(
-                f,
-                "{drawn_ns} {} {} {mx:.4}",
-                self.captured_ns, self.silent as u8
+            let mut line = format!(
+                "{drawn_ns} {} {} {mx:.4} {}",
+                self.captured_ns,
+                self.silent as u8,
+                drawn_ns.saturating_sub(started_ns) / 1000
             );
+            for v in self.left.shown.iter().chain(&self.right.shown) {
+                line.push_str(&format!(" {v:.4}"));
+            }
+            line.push('\n');
+            let _ = f.write_all(line.as_bytes());
         }
     }
 }

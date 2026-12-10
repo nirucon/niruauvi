@@ -16,6 +16,8 @@ pub struct Config {
     pub peaks: bool,
     /// Terminal pictures: auto, kitty or text.
     pub terminal: String,
+    /// The window's size in logical pixels (`--size WxH`; not in the file).
+    pub size: Option<(u16, u16)>,
 }
 
 impl Default for Config {
@@ -28,6 +30,7 @@ impl Default for Config {
             high_hz: 16000,
             peaks: true,
             terminal: "auto".into(),
+            size: None,
         }
     }
 }
