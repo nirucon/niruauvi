@@ -1,11 +1,13 @@
-//! The X11 window (NIRUKIT shell): the picture is drawn once per frame into
-//! one buffer and sent tile by tile through shared memory. A frame from the
-//! service wakes the loop through the socket's descriptor, so pictures follow
-//! the service's even clock; in silence the loop sleeps.
+//! The X11 window (NIRUKIT shell): the picture is kept between frames
+//! ([`Scene`]); each frame redraws only what moved, and only those
+//! rectangles go to the X server through shared memory. Pictures come on
+//! the engine's even clock while anything moves; in silence the loop
+//! sleeps.
 
 use crate::config::{self, Config};
 use crate::engine::{monotonic_ns, Engine};
 use crate::render::{draw, Colors, Pixels, Style};
+use crate::scene::Scene;
 use nirukit::canvas::Rect;
 use nirukit::keys::{Help, Keymap, Standard};
 use nirukit::look::{self, Tone};
@@ -56,8 +58,11 @@ pub struct Win {
     engine: Engine,
     keys: Keymap<K>,
     help: Help,
-    pixels: Pixels,
+    scene: Scene,
     colors: Colors,
+    /// An overlay (help, a toast, a status) was on the last picture: the
+    /// next one is drawn whole.
+    overlay: bool,
     w: i32,
     h: i32,
     quit: bool,
@@ -75,7 +80,8 @@ impl Win {
             engine,
             keys: keymap(),
             help: Help::default(),
-            pixels: Pixels::new(1, 1),
+            scene: Scene::new(),
+            overlay: false,
             colors: Colors::from_theme(0x0f0f10, 0xe5e5e5, 0xa8a8a8, 0x5a5a60, 0x2a2a2d),
             w: 1,
             h: 1,
@@ -84,6 +90,19 @@ impl Win {
             is_full: false,
             toast: None,
         }
+    }
+
+    /// How much of the window the next picture covers: all of it while an
+    /// overlay is up (and once after), else only what changed.
+    fn redraw(&mut self) -> Redraw {
+        let now = self.help.open || self.toast.is_some() || self.engine.status.is_some();
+        let r = if now || self.overlay {
+            Redraw::Full
+        } else {
+            Redraw::Partial
+        };
+        self.overlay = now;
+        r
     }
 
     fn set_style(&mut self, s: Style) {
@@ -99,7 +118,7 @@ impl Win {
 
 impl App for Win {
     fn paint(&mut self, f: &mut Frame) {
-        f.cv.blit(Rect::new(0, 0, self.w, self.h), &self.pixels.px);
+        f.cv.blit(Rect::new(0, 0, self.w, self.h), &self.scene.px.px);
         let all = Rect::new(0, 0, self.w, self.h);
         if let Some(msg) = self.engine.status.clone() {
             look::toast(f, all, &msg, Tone::Error);
@@ -112,13 +131,18 @@ impl App for Win {
     }
 
     fn dirty(&mut self, out: &mut Vec<Rect>) {
-        out.push(Rect::new(0, 0, self.w, self.h));
+        out.extend(
+            self.scene
+                .damage
+                .iter()
+                .map(|a| Rect::new(a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0)),
+        );
     }
 
     fn resize(&mut self, w: i32, h: i32) {
         self.w = w.max(1);
         self.h = h.max(1);
-        self.pixels.resize(self.w, self.h);
+        self.scene.resize(self.w, self.h);
         self.engine.set_style(self.engine.style);
     }
 
@@ -126,9 +150,10 @@ impl App for Win {
         let p = &theme.palette;
         self.colors = Colors::from_theme(p.background, p.foreground, p.muted, p.accent, p.border);
         let started = monotonic_ns();
-        self.engine.step();
+        let moving = self.engine.step();
         let view = self.engine.view(look::scale());
-        draw(&mut self.pixels, self.engine.style, &view, &self.colors);
+        let glowing = self.scene.draw(self.engine.style, &view, &self.colors);
+        self.engine.schedule(moving || glowing);
         self.engine.traced(started, monotonic_ns());
     }
 
@@ -192,6 +217,7 @@ impl App for Win {
         if self.toast.as_ref().is_some_and(|t| Instant::now() >= t.1) {
             self.toast = None;
         }
+        self.overlay = true;
         Redraw::Full
     }
 
@@ -214,12 +240,12 @@ impl App for Win {
     }
 
     fn wake_fd(&self) -> Option<i32> {
-        self.engine.fd()
+        Some(self.engine.wake_fd())
     }
 
     fn fd_ready(&mut self) -> Redraw {
-        if self.engine.readable() {
-            Redraw::Full
+        if self.engine.woke() {
+            self.redraw()
         } else {
             Redraw::None
         }

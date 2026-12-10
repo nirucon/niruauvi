@@ -176,6 +176,41 @@ impl Client {
         Ok(got.then_some(&self.frame))
     }
 
+    /// The next queued frame, oldest first (`Ok(None)` when nothing is
+    /// queued), for a consumer that keeps every frame on its capture time.
+    pub fn try_next(&mut self) -> io::Result<Option<&Frame>> {
+        loop {
+            // SAFETY: valid buffer.
+            let n = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    self.buf.as_mut_ptr() as *mut libc::c_void,
+                    self.buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the service stopped",
+                ));
+            }
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if self.frame.decode_into(&self.buf[..n as usize]) {
+                return Ok(Some(&self.frame));
+            }
+        }
+    }
+
     /// Wait up to `timeout` for a frame (for simple programs and tests).
     pub fn wait(&mut self, timeout: Duration) -> io::Result<Option<&Frame>> {
         let mut p = libc::pollfd {

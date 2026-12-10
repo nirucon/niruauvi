@@ -308,6 +308,94 @@ fn render(w: i32, h: i32) -> Result<(), String> {
     Ok(())
 }
 
+/// Replay the bar heights of a `NIRUAUVI_FRAMES` trace through the kept
+/// picture of the window at W x H: microseconds per picture (mean, p95) and
+/// pixels sent per picture.
+fn replay(path: &str, style: &str, w: i32, h: i32) -> Result<(), String> {
+    use crate::render::{Colors, View};
+    use crate::scene::Scene;
+    let style = crate::render::Style::parse(style).ok_or("style?")?;
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let c = Colors::from_theme(0x0f0f10, 0xe5e5e5, 0xa8a8a8, 0x5a5a60, 0x2a2a2d);
+    let mut sc = Scene::new();
+    sc.resize(w, h);
+    let mut peaks: Vec<f32> = Vec::new();
+    let mut times = Vec::new();
+    let mut merge = Vec::new();
+    let mut sent = 0u64;
+    let (mut raw, mut rawn) = (0u64, 0usize);
+    let mut areas = 0usize;
+    let mut n = 0u64;
+    let wave: Vec<f32> = (0..320).map(|i| (i as f32 * 0.07).sin() * 0.7).collect();
+    for (k, line) in text.lines().enumerate() {
+        let vals: Vec<f32> = line
+            .split_whitespace()
+            .skip(5)
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        if vals.len() < 2 {
+            continue;
+        }
+        if peaks.len() != vals.len() {
+            peaks = vals.clone();
+        }
+        for (p, v) in peaks.iter_mut().zip(&vals) {
+            *p = if *v > *p { *v } else { (*p - 0.004).max(*v) };
+        }
+        let half = vals.len() / 2;
+        let shift = k % 320;
+        let wl: Vec<f32> = wave[shift..]
+            .iter()
+            .chain(&wave[..shift])
+            .copied()
+            .collect();
+        let v = View {
+            left: &vals[..half],
+            right: &vals[half..],
+            peaks_left: &peaks[..half],
+            peaks_right: &peaks[half..],
+            wave_left: &wl,
+            wave_right: &wave,
+            wave_gain: 1.0,
+            bass: vals[..half / 8].iter().sum::<f32>() / (half / 8).max(1) as f32,
+            dt: 1.0 / 60.0,
+            peaks: true,
+            scale: 1.0,
+        };
+        let t0 = Instant::now();
+        sc.draw(style, &v, &c);
+        times.push(t0.elapsed().as_secs_f64() * 1e6);
+        merge.push(sc.merge_us);
+        raw += sc.raw_px;
+        rawn += sc.raw_n;
+        sent += sc
+            .damage
+            .iter()
+            .map(|a| ((a.x1 - a.x0) * (a.y1 - a.y0)) as u64)
+            .sum::<u64>();
+        areas += sc.damage.len();
+        n += 1;
+    }
+    let n = n.max(1);
+    times.sort_by(|a, b| a.total_cmp(b));
+    merge.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "{} {w}x{h}: {:.0} us mean, p95 {:.0} us (merge p50 {:.0} us), {} pixels and {} rectangles per picture",
+        style.name(),
+        times.iter().sum::<f64>() / n as f64,
+        times[(times.len() * 95 / 100).min(times.len() - 1)],
+        merge[merge.len() / 2],
+        sent / n,
+        areas as u64 / n
+    );
+    println!(
+        "  before merging: {} pixels in {} rectangles",
+        raw / n,
+        rawn as u64 / n
+    );
+    Ok(())
+}
+
 pub fn main(args: &[String]) -> Result<(), String> {
     let a = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     let num = |i: usize, d: f32| a(i).parse::<f32>().unwrap_or(d);
@@ -315,7 +403,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         "play" => play(a(1), num(2, 20.0), a(3)),
         "listen" => listen(num(1, 20.0), a(2), num(3, 60.0) as u8, num(4, 64.0) as u16),
         "render" => render(num(1, 900.0) as i32, num(2, 420.0) as i32),
+        "replay" => replay(a(1), a(2), num(3, 1920.0) as i32, num(4, 1080.0) as i32),
         "cava" => cava(num(1, 64.0) as usize, num(2, 20.0), a(3)),
-        _ => Err("bench play|listen|cava ...".into()),
+        _ => Err("bench play|listen|render|replay|cava ...".into()),
     }
 }

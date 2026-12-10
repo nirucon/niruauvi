@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.0 (2026-12-10)
+
+- Smoother window, the same motion as NIRUKIT 0.9.0: frames are kept with
+  their capture time (duplicates dropped), each picture shows the analysis a
+  short steady delay ago (the recent largest lag plus 3 ms), blended between
+  frames, followed by a glide (blur across bands, adaptive settle, 12 ms
+  attack, gravity). Colour tiers blend. Jerk is about four times lower in
+  every style.
+- An even repaint clock: an absolute timerfd with microsecond precision
+  while anything moves, none at all when the picture stands still. Silence
+  still costs no wake-ups and no drawing.
+- `smoothing = "calm" | "balanced" | "direct"` in the config file and
+  `--smoothing` on the command line (calm by default).
+- Much cheaper drawing: the picture is kept between frames and only what
+  changed is redrawn and put on screen; faster lines, discs and rings, the
+  Noir veil from a colour table. At full HD and 60 pictures per second the
+  window uses a fraction of the CPU it used (see docs/BENCHMARKS.md).
+- `--size WxH` for the window.
+- niruauvi-core: new `glide` module (Smoothing, History, Glide, Delay) and
+  `Client::try_next` for consumers that keep every frame. Nothing removed.
+- `tools/bench-styles.sh` and `tools/bench-styles.py`: the window style by
+  style at full HD, several builds side by side.
+
 ## 0.1.0 (2026-12-10)
 
 - First release. NIRUAUVI, the NIRUX audio visualiser, and its shared

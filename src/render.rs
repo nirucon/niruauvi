@@ -94,6 +94,29 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
+/// `v.floor() as i32` without a call into libm (x86-64 has no rounding
+/// instruction before SSE4.1, and these run for every row of every line).
+#[inline(always)]
+pub(crate) fn fl(v: f32) -> i32 {
+    let i = v as i32;
+    if (i as f32) > v {
+        i.saturating_sub(1)
+    } else {
+        i
+    }
+}
+
+/// `v.ceil() as i32`, the same way.
+#[inline(always)]
+pub(crate) fn ce(v: f32) -> i32 {
+    let i = v as i32;
+    if (i as f32) < v {
+        i.saturating_add(1)
+    } else {
+        i
+    }
+}
+
 /// `d` toward `c` by `a` (0..=256), in integers.
 #[inline(always)]
 pub fn blend_px(d: u32, c: u32, a: u32) -> u32 {
@@ -181,7 +204,21 @@ pub struct Pixels {
     col: Vec<f32>,
     col2: Vec<f32>,
     col3: Vec<f32>,
-    lut: Vec<u32>,
+    pub(crate) lut: Vec<u32>,
+    /// Noir's per-column scratch and its colour tables (the veil and the
+    /// reflection on the background, by opacity).
+    pub(crate) noir: Vec<[f32; 8]>,
+    veil_t: Vec<(i64, i64, i32, i32)>,
+    veil_lut: Vec<u32>,
+    veil_key: [u32; 4],
+    refl_lut: Vec<u32>,
+    refl_key: [u32; 2],
+    /// Drawing stays inside x0..x1, y0..y1.
+    clip: [i32; 4],
+    /// With `tracking` on, per row the columns `line` touched (first, last;
+    /// first > last: none).
+    pub(crate) touched: Vec<(i32, i32)>,
+    pub(crate) tracking: bool,
 }
 
 impl Pixels {
@@ -194,6 +231,15 @@ impl Pixels {
             col2: Vec::new(),
             col3: Vec::new(),
             lut: Vec::new(),
+            noir: Vec::new(),
+            veil_t: Vec::new(),
+            veil_lut: Vec::new(),
+            veil_key: [0; 4],
+            refl_lut: Vec::new(),
+            refl_key: [0; 2],
+            clip: [0; 4],
+            touched: Vec::new(),
+            tracking: false,
         };
         p.resize(w, h);
         p
@@ -205,16 +251,46 @@ impl Pixels {
             self.w = w;
             self.h = h;
             self.px = vec![0; (w * h) as usize];
+            self.touched = vec![(i32::MAX, i32::MIN); h as usize];
         }
+        self.reset_clip();
+    }
+
+    /// Keep drawing inside `x0..x1`, `y0..y1` (and the picture).
+    pub fn set_clip(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        self.clip = [x0.max(0), y0.max(0), x1.min(self.w), y1.min(self.h)];
+    }
+
+    pub fn reset_clip(&mut self) {
+        self.clip = [0, 0, self.w, self.h];
     }
 
     pub fn clear(&mut self, c: u32) {
         self.px.fill(c);
     }
 
+    /// Fill `x0..x1`, `y0..y1` (within the picture, not the clip).
+    pub fn fill(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
+        let (x0, x1) = (x0.max(0), x1.min(self.w));
+        let (y0, y1) = (y0.max(0), y1.min(self.h));
+        if x0 >= x1 {
+            return;
+        }
+        let w = self.w as usize;
+        for y in y0..y1 {
+            let i = y as usize * w;
+            self.px[i + x0 as usize..i + x1 as usize].fill(c);
+        }
+    }
+
+    #[inline(always)]
+    fn inside(&self, x: i32, y: i32) -> bool {
+        x >= self.clip[0] && y >= self.clip[1] && x < self.clip[2] && y < self.clip[3]
+    }
+
     #[inline]
     fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h || a <= 0.0 {
+        if !self.inside(x, y) || a <= 0.0 {
             return;
         }
         let i = (y * self.w + x) as usize;
@@ -223,19 +299,6 @@ impl Pixels {
         } else {
             blend_px(self.px[i], c, (a * 256.0) as u32)
         };
-    }
-
-    /// Brighten (additive light, clipped): soft glow that never darkens.
-    #[inline]
-    fn add(&mut self, x: i32, y: i32, c: u32, a: f32) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h || a <= 0.0 {
-            return;
-        }
-        let i = (y * self.w + x) as usize;
-        let d = self.px[i];
-        let k = (a.min(1.0) * 256.0) as u32;
-        let add = |s: u32| ((((d >> s) & 0xff) + ((((c >> s) & 0xff) * k) >> 8)).min(255)) << s;
-        self.px[i] = add(16) | add(8) | add(0);
     }
 
     /// Fade toward `c` by `k` (0 keeps, 1 replaces): the scope's phosphor.
@@ -250,21 +313,39 @@ impl Pixels {
         }
     }
 
+    /// [`Pixels::fade`] for columns `x0..x1` of row `y`.
+    pub fn fade_span(&mut self, y: i32, x0: i32, x1: i32, c: u32, k: f32) {
+        let (x0, x1) = (x0.max(0), x1.min(self.w));
+        if y < 0 || y >= self.h || x0 >= x1 {
+            return;
+        }
+        let i = (y * self.w) as usize;
+        let row = &mut self.px[i + x0 as usize..i + x1 as usize];
+        if k >= 0.999 {
+            row.fill(c);
+            return;
+        }
+        let k = (k * 256.0) as u32;
+        for p in row.iter_mut() {
+            *p = blend_px(*p, c, k);
+        }
+    }
+
     /// A vertical span of column `x` from `y0` (top) to `y1`, with
     /// fractional ends, coloured by `color(row)`, at opacity `a`. Inner rows
     /// are written without float work: the hot loop of every bar style.
     #[inline]
     fn vspan(&mut self, x: i32, y0: f32, y1: f32, a: f32, color: impl Fn(i32) -> u32) {
-        if x < 0 || x >= self.w || y1 <= y0 || a <= 0.0 {
+        if x < self.clip[0] || x >= self.clip[2] || y1 <= y0 || a <= 0.0 {
             return;
         }
-        let top = y0.max(0.0);
-        let bot = y1.min(self.h as f32);
+        let top = y0.max(self.clip[1] as f32);
+        let bot = y1.min(self.clip[3] as f32);
         if bot <= top {
             return;
         }
-        let ti = top.floor() as i32;
-        let bi = (bot.ceil() as i32).min(self.h);
+        let ti = fl(top);
+        let bi = ce(bot).min(self.clip[3]);
         let ai = (a.min(1.0) * 256.0) as u32;
         let w = self.w as usize;
         for y in ti..bi {
@@ -287,62 +368,121 @@ impl Pixels {
         }
     }
 
-    /// A vertical gradient span from `c0` at `y0` to `c1` at `y1`.
-    fn vgrad(&mut self, x: i32, y0: f32, y1: f32, a: f32, c0: u32, c1: u32) {
-        let span = (y1 - y0).max(1.0);
-        self.vspan(x, y0, y1, a, |y| {
-            let t = ((y as f32 + 0.5 - y0) / span).clamp(0.0, 1.0);
-            blend_px(c0, c1, (t * 256.0) as u32)
-        });
-    }
-
-    /// An anti-aliased line with round caps, `w` pixels wide.
+    /// An anti-aliased line with round caps, `w` pixels wide. Each row is
+    /// cut analytically: the pixels well inside are written at once, only
+    /// the rim is measured pixel by pixel (along the line by the distance
+    /// to it, which steps by a constant per pixel; past the ends by the
+    /// distance to the end point).
     pub fn line(&mut self, a: (f32, f32), b: (f32, f32), w: f32, c: u32, alpha: f32, glow: bool) {
         let hw = (w * 0.5).max(0.35);
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let len2 = (dx * dx + dy * dy).max(1e-6);
-        let inv_len2 = 1.0 / len2;
-        let inner = (hw - 0.5).max(0.0);
-        let inner2 = inner * inner;
-        let outer2 = (hw + 0.5) * (hw + 0.5);
-        let ymin = (a.1.min(b.1) - hw - 1.0).floor().max(0.0) as i32;
-        let ymax = (a.1.max(b.1) + hw + 1.0).ceil().min(self.h as f32 - 1.0) as i32;
+        let ro = hw + 0.5;
+        let ri = hw - 0.5;
+        let seg = Seg::new(a, b);
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let ymin = fl(a.1.min(b.1) - ro).max(cy0);
+        let ymax = ce(a.1.max(b.1) + ro).min(cy1 - 1);
+        let alpha = alpha.min(1.0);
+        let ai = (alpha * 256.0) as u32;
+        let a256 = alpha * 256.0;
+        let w = self.w as usize;
+        let (ux, uy, len) = (seg.ux, seg.uy, seg.len);
+        let (ex, ey) = (seg.bx - seg.ax, seg.by - seg.ay);
+        // Rows further than `ro` from both ends cross only the band
+        // between them: two straight edges, no square roots.
+        let band_lo = a.1.min(b.1) + ro;
+        let band_hi = a.1.max(b.1) - ro;
         for y in ymin..=ymax {
             let py = y as f32 + 0.5;
-            // The part of the segment within reach of this row.
-            let (t0, t1) = if dy.abs() < 1e-4 {
-                (0.0, 1.0)
-            } else {
-                let ta = (py - hw - 1.0 - a.1) / dy;
-                let tb = (py + hw + 1.0 - a.1) / dy;
-                (ta.min(tb).max(0.0), ta.max(tb).min(1.0))
+            let in_band = seg.side.is_some() && py > band_lo && py < band_hi && len > 1e-4;
+            let cut = match seg.side {
+                Some((k, inv)) if in_band => {
+                    let cx = seg.ax + (py - seg.ay) * k;
+                    let (eo, ei) = (ro * inv, ri * inv);
+                    Some((cx - eo, cx + eo, (ri > 0.0).then_some((cx - ei, cx + ei))))
+                }
+                _ => seg.spans(py, ro, ri),
             };
-            if t0 > t1 {
+            let Some((ol, or, inner)) = cut else {
+                continue;
+            };
+            let x0 = ce(ol - 0.5).max(cx0);
+            let x1 = fl(or - 0.5).min(cx1 - 1);
+            if x0 > x1 {
                 continue;
             }
-            let xa = a.0 + dx * t0;
-            let xb = a.0 + dx * t1;
-            let x0 = (xa.min(xb) - hw - 1.0).floor().max(0.0) as i32;
-            let x1 = (xa.max(xb) + hw + 1.0).ceil().min(self.w as f32 - 1.0) as i32;
-            for x in x0..=x1 {
-                let px = x as f32 + 0.5;
-                let t = (((px - a.0) * dx + (py - a.1) * dy) * inv_len2).clamp(0.0, 1.0);
-                let (qx, qy) = (a.0 + dx * t - px, a.1 + dy * t - py);
-                let d2 = qx * qx + qy * qy;
-                // Inside and outside without a square root; only the
-                // one-pixel rim is anti-aliased exactly.
-                let cov = if d2 <= inner2 {
-                    1.0
-                } else if d2 >= outer2 {
-                    continue;
-                } else {
-                    (hw + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
-                };
-                if cov > 0.0 {
-                    if glow {
-                        self.add(x, y, c, alpha * cov);
+            if self.tracking {
+                let t = &mut self.touched[y as usize];
+                t.0 = t.0.min(x0);
+                t.1 = t.1.max(x1);
+            }
+            let (il, ir) = match inner {
+                Some((l, r)) => (ce(l - 0.5).max(x0), fl(r - 0.5).min(x1)),
+                None => (x1 + 1, x1),
+            };
+            let ry = py - seg.ay;
+            let row = y as usize * w;
+            let px = &mut self.px[row..row + w];
+            // The rim: distance from the line (and along it) step by a
+            // constant per pixel.
+            let mut rim = |from: i32, to: i32| {
+                if from > to {
+                    return;
+                }
+                let fx = from as f32 + 0.5 - seg.ax;
+                let mut perp = fx * uy - ry * ux;
+                let mut along = fx * ux + ry * uy;
+                if in_band && !glow {
+                    // Away from the ends only the distance from the line
+                    // counts: no branches.
+                    for (j, p) in px[from as usize..=to as usize].iter_mut().enumerate() {
+                        let d = (perp + uy * j as f32).abs();
+                        let cov = (ro - d).clamp(0.0, 1.0);
+                        let k = (a256 * cov) as u32;
+                        *p = if k >= 256 { c } else { blend_px(*p, c, k) };
+                    }
+                    return;
+                }
+                for x in from..=to {
+                    let d = if along <= 0.0 {
+                        let fx = x as f32 + 0.5 - seg.ax;
+                        (fx * fx + ry * ry).sqrt()
+                    } else if along >= len {
+                        let (qx, qy) = (x as f32 + 0.5 - seg.ax - ex, ry - ey);
+                        (qx * qx + qy * qy).sqrt()
                     } else {
-                        self.blend(x, y, c, alpha * cov);
+                        perp.abs()
+                    };
+                    perp += uy;
+                    along += ux;
+                    let cov = ro - d;
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let cov = if cov > 1.0 { 1.0 } else { cov };
+                    let p = &mut px[x as usize];
+                    *p = if glow {
+                        add_px(*p, c, (a256 * cov) as u32)
+                    } else if alpha * cov >= 1.0 {
+                        c
+                    } else {
+                        blend_px(*p, c, (a256 * cov) as u32)
+                    };
+                }
+            };
+            let left_end = il.min(x1 + 1);
+            rim(x0, left_end - 1);
+            rim((ir + 1).max(left_end), x1);
+            if il <= ir {
+                let span = &mut px[il as usize..=ir as usize];
+                if glow {
+                    for p in span.iter_mut() {
+                        *p = add_px(*p, c, ai);
+                    }
+                } else if ai >= 256 {
+                    span.fill(c);
+                } else {
+                    for p in span.iter_mut() {
+                        *p = blend_px(*p, c, ai);
                     }
                 }
             }
@@ -351,8 +491,11 @@ impl Pixels {
 
     /// A filled disc with an anti-aliased edge.
     fn disc(&mut self, cx: f32, cy: f32, r: f32, c: u32, a: f32) {
-        let y0 = (cy - r - 1.0).floor().max(0.0) as i32;
-        let y1 = (cy + r + 1.0).ceil().min(self.h as f32 - 1.0) as i32;
+        let y0 = fl(cy - r - 1.0).max(self.clip[1]);
+        let y1 = ce(cy + r + 1.0).min(self.clip[3] - 1);
+        let ai = (a.min(1.0) * 256.0) as u32;
+        let inner = (r - 0.5).max(0.0);
+        let w = self.w as usize;
         for y in y0..=y1 {
             let dy = y as f32 + 0.5 - cy;
             if dy.abs() > r + 1.0 {
@@ -360,41 +503,210 @@ impl Pixels {
             }
             let half = (r * r - dy * dy).max(0.0).sqrt();
             // The inside of the row at once, the rim pixel by pixel.
-            let inner = (r - 0.5).max(0.0);
             let ih = (inner * inner - dy * dy).max(0.0).sqrt();
-            let (fx0, fx1) = ((cx - ih).ceil() as i32, (cx + ih).floor() as i32 - 1);
-            let ai = (a.min(1.0) * 256.0) as u32;
-            let x0 = (cx - half - 1.0).floor().max(0.0) as i32;
-            let x1 = (cx + half + 1.0).ceil().min(self.w as f32 - 1.0) as i32;
-            for x in x0..=x1 {
-                if x >= fx0 && x <= fx1 && ih > 0.0 {
-                    let i = (y * self.w + x) as usize;
-                    self.px[i] = blend_px(self.px[i], c, ai);
-                    continue;
-                }
+            let (fx0, fx1) = if ih > 0.0 {
+                (
+                    ce(cx - ih).max(self.clip[0]),
+                    (fl(cx + ih) - 1).min(self.clip[2] - 1),
+                )
+            } else {
+                (1, 0)
+            };
+            let x0 = fl(cx - half - 1.0).max(self.clip[0]);
+            let x1 = ce(cx + half + 1.0).min(self.clip[2] - 1);
+            let rim = |p: &mut Pixels, x: i32| {
                 let dx = x as f32 + 0.5 - cx;
                 let d = (dx * dx + dy * dy).sqrt();
                 let cov = (r + 0.5 - d).clamp(0.0, 1.0);
-                self.blend(x, y, c, a * cov);
+                p.blend(x, y, c, a * cov);
+            };
+            if fx0 <= fx1 {
+                for x in x0..fx0 {
+                    rim(self, x);
+                }
+                for p in &mut self.px[y as usize * w + fx0 as usize..=y as usize * w + fx1 as usize]
+                {
+                    *p = blend_px(*p, c, ai);
+                }
+                for x in fx1 + 1..=x1 {
+                    rim(self, x);
+                }
+            } else {
+                for x in x0..=x1 {
+                    rim(self, x);
+                }
             }
         }
     }
 
-    /// A ring (circle outline) of width `w`.
+    /// A ring (circle outline) of width `w`: only the pixels near the
+    /// circle are measured.
     fn ring(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: u32, a: f32) {
-        let n = ((2.0 * PI * r) / 6.0).clamp(24.0, 360.0) as usize;
-        let mut prev = (cx + r, cy);
-        for i in 1..=n {
-            let t = 2.0 * PI * i as f32 / n as f32;
-            let p = (cx + r * t.cos(), cy + r * t.sin());
-            self.line(prev, p, w, c, a, false);
-            prev = p;
+        let hw = (w * 0.5).max(0.35);
+        let ro = r + hw + 0.5;
+        let ri = (r - hw - 0.5).max(0.0);
+        let y0 = fl(cy - ro).max(self.clip[1]);
+        let y1 = ce(cy + ro).min(self.clip[3] - 1);
+        for y in y0..=y1 {
+            let dy = y as f32 + 0.5 - cy;
+            if dy.abs() > ro {
+                continue;
+            }
+            let xo = (ro * ro - dy * dy).sqrt();
+            let xi = if dy.abs() < ri {
+                (ri * ri - dy * dy).sqrt()
+            } else {
+                -1.0
+            };
+            let seg = |p: &mut Pixels, l: f32, rr: f32| {
+                let x0 = ce(l - 0.5).max(p.clip[0]);
+                let x1 = fl(rr - 0.5).min(p.clip[2] - 1);
+                for x in x0..=x1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let cov = (hw + 0.5 - (d - r).abs()).clamp(0.0, 1.0);
+                    p.blend(x, y, c, a * cov);
+                }
+            };
+            if xi < 0.0 {
+                seg(self, cx - xo, cx + xo);
+            } else {
+                seg(self, cx - xo, cx - xi);
+                seg(self, cx + xi, cx + xo);
+            }
         }
     }
 }
 
+/// `d` brightened by `c` times `a` (0..=256), each channel clipped.
+#[inline(always)]
+pub fn add_px(d: u32, c: u32, a: u32) -> u32 {
+    let ch = |s: u32| ((((d >> s) & 0xff) + ((((c >> s) & 0xff) * a) >> 8)).min(255)) << s;
+    ch(16) | ch(8) | ch(0)
+}
+
+/// A line segment and its row intersections, with what every row needs
+/// worked out once.
+struct Seg {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    ux: f32,
+    uy: f32,
+    len: f32,
+    /// `ux / uy` and `1 / |uy|` (the band's sides), `uy / ux` and `1 / ux`
+    /// (its ends); `None` for a horizontal or vertical line.
+    side: Option<(f32, f32)>,
+    ends: Option<(f32, f32)>,
+}
+
+impl Seg {
+    fn new(a: (f32, f32), b: (f32, f32)) -> Seg {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        let (ux, uy) = if len > 1e-4 {
+            (dx / len, dy / len)
+        } else {
+            (1.0, 0.0)
+        };
+        Seg {
+            ax: a.0,
+            ay: a.1,
+            bx: b.0,
+            by: b.1,
+            ux,
+            uy,
+            len,
+            side: (uy.abs() > 1e-6).then(|| (ux / uy, 1.0 / uy.abs())),
+            ends: (ux.abs() > 1e-6).then(|| (uy / ux, 1.0 / ux)),
+        }
+    }
+
+    /// Where the row at height `py` crosses the points within `ro` of the
+    /// segment (a capsule: the round ends and the band between them), and
+    /// within `ri` (none if `ri` is not positive).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    fn spans(&self, py: f32, ro: f32, ri: f32) -> Option<(f32, f32, Option<(f32, f32)>)> {
+        #[inline(always)]
+        fn mn(a: f32, b: f32) -> f32 {
+            if a < b {
+                a
+            } else {
+                b
+            }
+        }
+        #[inline(always)]
+        fn mx(a: f32, b: f32) -> f32 {
+            if a > b {
+                a
+            } else {
+                b
+            }
+        }
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut li, mut hi_i) = (f32::INFINITY, f32::NEG_INFINITY);
+        let da = py - self.ay;
+        let db = py - self.by;
+        for (ex, d) in [(self.ax, da), (self.bx, db)] {
+            let d2 = d * d;
+            if d2 <= ro * ro {
+                let s = (ro * ro - d2).sqrt();
+                lo = mn(lo, ex - s);
+                hi = mx(hi, ex + s);
+                if ri > 0.0 && d2 <= ri * ri {
+                    let s = (ri * ri - d2).sqrt();
+                    li = mn(li, ex - s);
+                    hi_i = mx(hi_i, ex + s);
+                }
+            }
+        }
+        if self.len > 1e-4 {
+            let ry = da;
+            // Between the two ends.
+            let (b0, b1, ends_ok) = match self.ends {
+                Some((k, inv)) => {
+                    let b0 = self.ax - ry * k;
+                    let b1 = b0 + self.len * inv;
+                    (mn(b0, b1), mx(b0, b1), true)
+                }
+                None => {
+                    let t = ry * self.uy;
+                    (f32::NEG_INFINITY, f32::INFINITY, t >= 0.0 && t <= self.len)
+                }
+            };
+            if ends_ok {
+                // Within r of the line.
+                let band = |r: f32| match self.side {
+                    Some((k, inv)) => {
+                        let c = self.ax + ry * k;
+                        Some((mx(c - r * inv, b0), mn(c + r * inv, b1)))
+                    }
+                    None => (ry.abs() <= r).then_some((b0, b1)),
+                };
+                if let Some((s0, s1)) = band(ro) {
+                    if s0 <= s1 {
+                        lo = mn(lo, s0);
+                        hi = mx(hi, s1);
+                    }
+                }
+                if ri > 0.0 {
+                    if let Some((s0, s1)) = band(ri) {
+                        if s0 <= s1 {
+                            li = mn(li, s0);
+                            hi_i = mx(hi_i, s1);
+                        }
+                    }
+                }
+            }
+        }
+        (lo <= hi).then_some((lo, hi, (li <= hi_i).then_some((li, hi_i))))
+    }
+}
+
 /// Catmull-Rom through `v` (evenly spaced over `w` columns) into `out`.
-fn curve(v: &[f32], w: usize, out: &mut Vec<f32>) {
+pub(crate) fn curve(v: &[f32], w: usize, out: &mut Vec<f32>) {
     out.clear();
     let n = v.len();
     if n == 0 {
@@ -408,7 +720,7 @@ fn curve(v: &[f32], w: usize, out: &mut Vec<f32>) {
     let at = |i: isize| v[i.clamp(0, n as isize - 1) as usize];
     for x in 0..w {
         let f = (x as f32 + 0.5) / w as f32 * (n - 1) as f32;
-        let i = f.floor() as isize;
+        let i = fl(f) as isize;
         let t = f - i as f32;
         let (p0, p1, p2, p3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
         let t2 = t * t;
@@ -422,20 +734,27 @@ fn curve(v: &[f32], w: usize, out: &mut Vec<f32>) {
     }
 }
 
-fn combined(l: &[f32], r: &[f32], i: usize) -> f32 {
+pub(crate) fn combined(l: &[f32], r: &[f32], i: usize) -> f32 {
     let a = l.get(i).copied().unwrap_or(0.0);
     let b = r.get(i).copied().unwrap_or(a);
     a.max(b)
 }
 
+/// How strongly a peak cap shows: it fades in over `ramp` pixels once it
+/// is `gap` above its bar, instead of popping in and out at a threshold.
+#[inline]
+pub(crate) fn cap_alpha(above: f32, gap: f32, ramp: f32) -> f32 {
+    ((above - gap) / ramp.max(1e-3)).clamp(0.0, 1.0)
+}
+
 /// Draw `style` over the whole picture.
 pub fn draw(p: &mut Pixels, style: Style, v: &View, c: &Colors) {
+    p.reset_clip();
     match style {
         Style::Scope => {
             // Phosphor: the previous picture fades instead of vanishing.
-            let k = 1.0 - (-v.dt.max(0.001) / 0.045).exp();
-            p.fade(c.bg, k);
-            scope(p, v, c);
+            p.fade(c.bg, scope_fade(v.dt));
+            draw_scope(p, v, c);
         }
         _ => {
             p.clear(c.bg);
@@ -450,145 +769,356 @@ pub fn draw(p: &mut Pixels, style: Style, v: &View, c: &Colors) {
     }
 }
 
-fn bars(p: &mut Pixels, v: &View, c: &Colors) {
-    let n = v.left.len().max(1);
-    let (w, h) = (p.w as f32, p.h as f32);
-    let margin = (w * 0.03).max(4.0 * v.scale);
-    let top = h * 0.06;
-    let base = h * 0.80;
-    let area = base - top;
-    let slot = (w - 2.0 * margin) / n as f32;
-    let bw = (slot * 0.72).max(1.0);
-    let radius = (bw * 0.5).min(6.0 * v.scale);
-    let mut lut = std::mem::take(&mut p.lut);
-    lut.clear();
-    lut.extend((0..p.h).map(|y| {
-        mix(
-            c.low,
-            c.high,
-            ((base - y as f32 - 0.5) / area).clamp(0.0, 1.0).powf(0.9),
-        )
-    }));
-    let refl = mix(c.bg, mix(c.low, c.high, 0.3), 0.5);
-    for i in 0..n {
-        let x0 = margin + slot * i as f32 + (slot - bw) * 0.5;
-        let x1 = x0 + bw;
-        let hgt = combined(v.left, v.right, i) * area;
-        if hgt < 0.5 {
-            continue;
+/// How far the scope's previous picture fades in `dt` seconds.
+pub(crate) fn scope_fade(dt: f32) -> f32 {
+    1.0 - (-dt.max(0.001) / 0.045).exp()
+}
+
+/// Where the bars are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BarsGeo {
+    pub margin: f32,
+    pub base: f32,
+    pub area: f32,
+    pub slot: f32,
+    pub bw: f32,
+    pub radius: f32,
+    pub scale: f32,
+    pub w: f32,
+}
+
+impl BarsGeo {
+    pub fn new(w: i32, h: i32, n: usize, scale: f32) -> BarsGeo {
+        let n = n.max(1);
+        let (w, h) = (w as f32, h as f32);
+        let margin = (w * 0.03).max(4.0 * scale);
+        let top = h * 0.06;
+        let base = h * 0.80;
+        let slot = (w - 2.0 * margin) / n as f32;
+        let bw = (slot * 0.72).max(1.0);
+        BarsGeo {
+            margin,
+            base,
+            area: base - top,
+            slot,
+            bw,
+            radius: (bw * 0.5).min(6.0 * scale),
+            scale,
+            w,
         }
+    }
+
+    pub fn x(&self, i: usize) -> (f32, f32) {
+        let x0 = self.margin + self.slot * i as f32 + (self.slot - self.bw) * 0.5;
+        (x0, x0 + self.bw)
+    }
+
+    pub fn floor_row(&self) -> i32 {
+        (self.base + self.scale) as i32
+    }
+
+    /// The bar gradient by row.
+    pub fn lut(&self, h: i32, c: &Colors, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend((0..h).map(|y| {
+            mix(
+                c.low,
+                c.high,
+                ((self.base - y as f32 - 0.5) / self.area)
+                    .clamp(0.0, 1.0)
+                    .powf(0.9),
+            )
+        }));
+    }
+
+    pub fn reflection(c: &Colors) -> u32 {
+        mix(c.bg, mix(c.low, c.high, 0.3), 0.5)
+    }
+
+    /// The floor line over the columns `x0..x1`.
+    pub fn floor(&self, p: &mut Pixels, c: &Colors, x0: i32, x1: i32) {
+        let y = self.floor_row();
+        for x in (self.margin as i32).max(x0)..((self.w - self.margin) as i32).min(x1) {
+            p.blend(x, y, c.border, 0.6);
+        }
+    }
+
+    /// The rows of bar `i`'s reflection that differ between bar heights
+    /// `h0` and `h1` (pixels), as row ranges into `out`: the reflection is
+    /// faint, so a small change of height leaves most rows' colour as it is.
+    pub fn reflection_changes(
+        &self,
+        i: usize,
+        h0: f32,
+        h1: f32,
+        c: &Colors,
+        out: &mut Vec<(i32, i32)>,
+    ) {
+        let (bg, refl) = (c.bg, Self::reflection(c));
+        let (x0, x1) = self.x(i);
+        let (c0, c1) = (fl(x0), ce(x1));
+        let cov = |x: i32| ((x + 1) as f32).min(x1) - (x as f32).max(x0);
+        let covs = [cov(c0), cov((c0 + 1).min(c1 - 1)), cov(c1 - 1)];
+        let ry = self.base + 2.0 * self.scale;
+        let prof = |h: f32| {
+            let rh = h * 0.32;
+            (h >= 0.5, rh, ce(rh))
+        };
+        let (p0, p1) = (prof(h0), prof(h1));
+        let level = |p: (bool, f32, i32), k: i32, c: f32| -> u32 {
+            if !p.0 || k >= p.2 {
+                return 0;
+            }
+            let a = 0.30 * (1.0 - k as f32 / p.1.max(1.0)).powi(2) * c;
+            if a > 0.0 {
+                (a * 256.0) as u32
+            } else {
+                0
+            }
+        };
+        // The reflection lies on the background.
+        let colour = |k: u32| blend_px(bg, refl, k);
+        let mut run: Option<i32> = None;
+        let kmax = p0.2.max(p1.2);
+        for k in 0..=kmax {
+            let differs = k < kmax
+                && covs
+                    .iter()
+                    .any(|&c| c > 0.0 && colour(level(p0, k, c)) != colour(level(p1, k, c)));
+            let y = (ry + k as f32) as i32;
+            match (differs, run) {
+                (true, None) => run = Some(y),
+                (false, Some(a)) => {
+                    out.push((a, y));
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Bar `i`, `val` of the full height, its cap at `pk`: the body with a
+    /// rounded top, the reflection on the floor and the cap (`p.lut` holds
+    /// the gradient).
+    pub fn bar(&self, p: &mut Pixels, i: usize, val: f32, pk: f32, peaks: bool, c: &Colors) {
+        let hgt = val * self.area;
+        if hgt < 0.5 {
+            return;
+        }
+        let (x0, x1) = self.x(i);
+        let s = self.scale;
+        let base = self.base;
         let y_top = base - hgt;
-        for x in x0.floor() as i32..x1.ceil() as i32 {
+        let refl = Self::reflection(c);
+        let lut = std::mem::take(&mut p.lut);
+        let r = self.radius.min(hgt * 0.5);
+        let rh = hgt * 0.32;
+        let ry = base + 2.0 * s;
+        for x in fl(x0)..ce(x1) {
             let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
             if cov <= 0.0 {
                 continue;
             }
             // Rounded top: a circle profile over the bar's width.
             let dx = (x as f32 + 0.5 - (x0 + x1) * 0.5).abs();
-            let r = radius.min(hgt * 0.5);
-            let cap = if dx > bw * 0.5 - r {
-                let e = dx - (bw * 0.5 - r);
+            let cap = if dx > self.bw * 0.5 - r {
+                let e = dx - (self.bw * 0.5 - r);
                 r - (r * r - e * e).max(0.0).sqrt()
             } else {
                 0.0
             };
             p.vspan(x, y_top + cap, base, cov, |y| lut[y as usize]);
-            // The reflection on the floor, fading out.
-            let rh = hgt * 0.32;
-            for k in 0..(rh.ceil() as i32) {
-                let y = base + 2.0 * v.scale + k as f32;
-                let a = 0.30 * (1.0 - k as f32 / rh.max(1.0)).powi(2) * cov;
-                p.blend(x, y as i32, refl, a);
+        }
+        // The reflection on the floor, fading out, row by row.
+        let cx0 = fl(x0).max(p.clip[0]);
+        let cx1 = ce(x1).min(p.clip[2]);
+        let k0 = fl(p.clip[1] as f32 - ry).max(0);
+        let k1 = (ce(p.clip[3] as f32 - ry) + 1).min(ce(rh));
+        let w = p.w as usize;
+        for k in k0..k1 {
+            let y = (ry + k as f32) as i32;
+            if y < p.clip[1] || y >= p.clip[3] {
+                continue;
+            }
+            let a = 0.30 * (1.0 - k as f32 / rh.max(1.0)).powi(2);
+            for x in cx0..cx1 {
+                let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
+                let a = a * cov;
+                if a > 0.0 {
+                    let i = y as usize * w + x as usize;
+                    p.px[i] = blend_px(p.px[i], refl, (a * 256.0) as u32);
+                }
             }
         }
-        if v.peaks {
-            let pk = combined(v.peaks_left, v.peaks_right, i) * area;
-            if pk > hgt + 2.0 * v.scale {
-                let y = base - pk;
-                let t = (1.6 * v.scale).max(1.0);
-                for x in x0.floor() as i32..x1.ceil() as i32 {
+        p.lut = lut;
+        if peaks {
+            let pkh = pk * self.area;
+            let fade = cap_alpha(pkh - hgt, 1.0 * s, 2.0 * s);
+            if fade > 0.0 {
+                let y = base - pkh;
+                let t = (1.6 * s).max(1.0);
+                for x in fl(x0)..ce(x1) {
                     let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
-                    p.vspan(x, y - t, y, cov * 0.85, |_| c.fg);
+                    p.vspan(x, y - t, y, cov * 0.85 * fade, |_| c.fg);
                 }
             }
         }
     }
+}
+
+fn bars(p: &mut Pixels, v: &View, c: &Colors) {
+    let g = BarsGeo::new(p.w, p.h, v.left.len(), v.scale);
+    let mut lut = std::mem::take(&mut p.lut);
+    g.lut(p.h, c, &mut lut);
     p.lut = lut;
-    // The floor line.
-    for x in margin as i32..(w - margin) as i32 {
-        p.blend(x, (base + v.scale) as i32, c.border, 0.6);
+    for i in 0..v.left.len() {
+        g.bar(
+            p,
+            i,
+            combined(v.left, v.right, i),
+            combined(v.peaks_left, v.peaks_right, i),
+            v.peaks,
+            c,
+        );
+    }
+    g.floor(p, c, 0, p.w);
+}
+
+/// Where the stereo mirror's bars are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MirrorGeo {
+    pub margin: f32,
+    pub mid: f32,
+    pub reach: f32,
+    pub slot: f32,
+    pub bw: f32,
+    pub cx: f32,
+    pub scale: f32,
+    pub w: f32,
+}
+
+impl MirrorGeo {
+    pub fn new(w: i32, h: i32, n: usize, scale: f32) -> MirrorGeo {
+        let n = n.max(1);
+        let (w, h) = (w as f32, h as f32);
+        let margin = (w * 0.02).max(4.0 * scale);
+        let half = (w - 2.0 * margin) * 0.5;
+        let slot = half / n as f32;
+        MirrorGeo {
+            margin,
+            mid: h * 0.5,
+            reach: h * 0.44,
+            slot,
+            bw: (slot * 0.66).max(1.0),
+            cx: w * 0.5,
+            scale,
+            w,
+        }
+    }
+
+    /// Bar `i` of `side` (0 left, 1 right): bass in the middle.
+    pub fn x(&self, side: usize, i: usize) -> (f32, f32) {
+        let off = self.slot * i as f32 + (self.slot - self.bw) * 0.5;
+        if side == 0 {
+            (self.cx - off - self.bw, self.cx - off)
+        } else {
+            (self.cx + off, self.cx + off + self.bw)
+        }
+    }
+
+    pub fn lut(&self, h: i32, c: &Colors, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend((0..h).map(|y| {
+            mix(
+                c.low,
+                c.high,
+                ((y as f32 + 0.5 - self.mid).abs() / self.reach)
+                    .clamp(0.0, 1.0)
+                    .powf(0.8),
+            )
+        }));
+    }
+
+    pub fn hair_row(&self) -> i32 {
+        self.mid as i32
+    }
+
+    /// The hairline through the centre over the columns `x0..x1`.
+    pub fn hair(&self, p: &mut Pixels, c: &Colors, x0: i32, x1: i32) {
+        let y = self.hair_row();
+        for x in (self.margin as i32).max(x0)..((self.w - self.margin) as i32).min(x1) {
+            p.blend(x, y, c.border, 0.5);
+        }
+    }
+
+    pub fn bar(
+        &self,
+        p: &mut Pixels,
+        side: usize,
+        i: usize,
+        val: f32,
+        pk: f32,
+        peaks: bool,
+        c: &Colors,
+    ) {
+        let (x0, x1) = self.x(side, i);
+        let (mid, s) = (self.mid, self.scale);
+        let e = val * self.reach;
+        if e >= 0.5 {
+            let lut = std::mem::take(&mut p.lut);
+            for x in fl(x0)..ce(x1) {
+                let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                p.vspan(x, mid - e, mid + e, cov, |y| lut[y as usize]);
+            }
+            p.lut = lut;
+        }
+        if peaks {
+            let pk = pk * self.reach;
+            let fade = cap_alpha(pk - e, 1.0 * s, 2.0 * s);
+            if fade > 0.0 {
+                let t = (1.4 * s).max(1.0);
+                for x in fl(x0)..ce(x1) {
+                    let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
+                    p.vspan(x, mid - pk - t, mid - pk, cov * 0.7 * fade, |_| c.fg);
+                    p.vspan(x, mid + pk, mid + pk + t, cov * 0.7 * fade, |_| c.fg);
+                }
+            }
+        }
     }
 }
 
 fn mirror(p: &mut Pixels, v: &View, c: &Colors) {
     // Bass in the middle, the left channel to the left, the right channel to
     // the right; each bar grows up and down from the centre line.
-    let n = v.left.len().max(1);
-    let (w, h) = (p.w as f32, p.h as f32);
-    let margin = (w * 0.02).max(4.0 * v.scale);
-    let mid = h * 0.5;
-    let reach = h * 0.44;
-    let half = (w - 2.0 * margin) * 0.5;
-    let slot = half / n as f32;
-    let bw = (slot * 0.66).max(1.0);
-    let cx = w * 0.5;
+    let g = MirrorGeo::new(p.w, p.h, v.left.len(), v.scale);
     let mut lut = std::mem::take(&mut p.lut);
-    lut.clear();
-    lut.extend((0..p.h).map(|y| {
-        mix(
-            c.low,
-            c.high,
-            ((y as f32 + 0.5 - mid).abs() / reach)
-                .clamp(0.0, 1.0)
-                .powf(0.8),
-        )
-    }));
+    g.lut(p.h, c, &mut lut);
+    p.lut = lut;
     for side in 0..2 {
-        let vals = if side == 0 { v.left } else { v.right };
-        let peaks = if side == 0 {
-            v.peaks_left
+        let (vals, peaks) = if side == 0 {
+            (v.left, v.peaks_left)
         } else {
-            v.peaks_right
+            (v.right, v.peaks_right)
         };
-        for i in 0..n {
-            let val = vals.get(i).copied().unwrap_or(0.0);
-            let off = slot * i as f32 + (slot - bw) * 0.5;
-            let (x0, x1) = if side == 0 {
-                (cx - off - bw, cx - off)
-            } else {
-                (cx + off, cx + off + bw)
-            };
-            let e = val * reach;
-            if e >= 0.5 {
-                for x in x0.floor() as i32..x1.ceil() as i32 {
-                    let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    p.vspan(x, mid - e, mid + e, cov, |y| lut[y as usize]);
-                }
-            }
-            if v.peaks {
-                let pk = peaks.get(i).copied().unwrap_or(0.0) * reach;
-                if pk > e + 2.0 * v.scale {
-                    let t = (1.4 * v.scale).max(1.0);
-                    for x in x0.floor() as i32..x1.ceil() as i32 {
-                        let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
-                        p.vspan(x, mid - pk - t, mid - pk, cov * 0.7, |_| c.fg);
-                        p.vspan(x, mid + pk, mid + pk + t, cov * 0.7, |_| c.fg);
-                    }
-                }
-            }
+        for i in 0..v.left.len() {
+            g.bar(
+                p,
+                side,
+                i,
+                vals.get(i).copied().unwrap_or(0.0),
+                peaks.get(i).copied().unwrap_or(0.0),
+                v.peaks,
+                c,
+            );
         }
     }
-    p.lut = lut;
-    // A hairline through the centre.
-    for x in margin as i32..(w - margin) as i32 {
-        p.blend(x, mid as i32, c.border, 0.5);
-    }
+    g.hair(p, c, 0, p.w);
 }
 
-fn scope(p: &mut Pixels, v: &View, c: &Colors) {
+pub(crate) fn draw_scope(p: &mut Pixels, v: &View, c: &Colors) {
     let (w, h) = (p.w as f32, p.h as f32);
     let margin = (w * 0.03).max(4.0 * v.scale);
     let mid = h * 0.5;
@@ -617,120 +1147,426 @@ fn scope(p: &mut Pixels, v: &View, c: &Colors) {
     }
 }
 
-fn radial(p: &mut Pixels, v: &View, c: &Colors) {
-    let n = v.left.len().max(1);
-    let (w, h) = (p.w as f32, p.h as f32);
-    let (cx, cy) = (w * 0.5, h * 0.5);
-    let m = w.min(h);
-    let r0 = m * 0.17 * (1.0 + 0.10 * v.bass);
-    let reach = m * 0.29;
-    let gap = 4.0 * v.scale;
-    // Bar width from the circumference, so bars never touch.
-    let bw = ((PI * r0) / n as f32 * 0.62).clamp(1.0, 14.0 * v.scale);
-    // The centre glows with the bass.
-    p.disc(
-        cx,
-        cy,
-        r0 - gap,
-        mix(c.bg, c.low, 0.25 + 0.5 * v.bass),
-        0.55,
-    );
-    p.ring(cx, cy, r0 - gap, (1.2 * v.scale).max(1.0), c.border, 0.9);
-    for side in 0..2 {
-        let vals = if side == 0 { v.left } else { v.right };
-        let peaks = if side == 0 {
-            v.peaks_left
+/// Where the radial picture is (it breathes with the bass).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RadialGeo {
+    pub n: usize,
+    pub cx: f32,
+    pub cy: f32,
+    pub r0: f32,
+    pub reach: f32,
+    pub gap: f32,
+    pub bw: f32,
+    pub scale: f32,
+}
+
+/// One radial bar: from `a` to `b`, `len` long, in `col`, its cap at `cap`
+/// (if shown) with the cap's opacity.
+pub(crate) struct Spoke {
+    pub a: (f32, f32),
+    pub b: (f32, f32),
+    pub len: f32,
+    pub col: u32,
+    pub cap: Option<((f32, f32), f32)>,
+}
+
+impl RadialGeo {
+    pub fn new(w: i32, h: i32, n: usize, bass: f32, scale: f32) -> RadialGeo {
+        let n = n.max(1);
+        let (w, h) = (w as f32, h as f32);
+        let m = w.min(h);
+        let r0 = m * 0.17 * (1.0 + 0.10 * bass);
+        RadialGeo {
+            n,
+            cx: w * 0.5,
+            cy: h * 0.5,
+            r0,
+            reach: m * 0.29,
+            gap: 4.0 * scale,
+            // Bar width from the circumference, so bars never touch.
+            bw: ((PI * r0) / n as f32 * 0.62).clamp(1.0, 14.0 * scale),
+            scale,
+        }
+    }
+
+    pub fn centre_colour(c: &Colors, bass: f32) -> u32 {
+        mix(c.bg, c.low, 0.25 + 0.5 * bass)
+    }
+
+    pub fn spoke(
+        &self,
+        side: usize,
+        i: usize,
+        val: f32,
+        pk: f32,
+        peaks: bool,
+        c: &Colors,
+    ) -> Spoke {
+        // Bass at the top, treble at the bottom; left channel on the left.
+        let t = PI * (i as f32 + 0.5) / self.n as f32;
+        let ang = if side == 0 {
+            -PI / 2.0 - t
         } else {
-            v.peaks_right
+            -PI / 2.0 + t
         };
-        for i in 0..n {
-            // Bass at the top, treble at the bottom; left channel on the left.
-            let t = PI * (i as f32 + 0.5) / n as f32;
-            let ang = if side == 0 {
-                -PI / 2.0 - t
-            } else {
-                -PI / 2.0 + t
-            };
-            let (dx, dy) = (ang.cos(), ang.sin());
-            let val = vals.get(i).copied().unwrap_or(0.0);
-            let len = val * reach;
-            let a = (cx + dx * r0, cy + dy * r0);
-            if len >= 0.5 {
-                let b = (cx + dx * (r0 + len), cy + dy * (r0 + len));
-                let col = mix(c.low, c.high, val.powf(0.8));
-                if len > 4.0 * v.scale {
-                    p.line(a, b, bw * 1.7, col, 0.10, true);
-                }
-                p.line(a, b, bw, col, 1.0, false);
+        let (dx, dy) = (ang.cos(), ang.sin());
+        let len = val * self.reach;
+        let r0 = self.r0;
+        let a = (self.cx + dx * r0, self.cy + dy * r0);
+        let b = (self.cx + dx * (r0 + len), self.cy + dy * (r0 + len));
+        let cap = if peaks {
+            let pk = pk * self.reach;
+            let fade = cap_alpha(pk - len, 2.0 * self.scale, 2.0 * self.scale);
+            (fade > 0.0).then_some({
+                (
+                    (self.cx + dx * (r0 + pk), self.cy + dy * (r0 + pk)),
+                    0.8 * fade,
+                )
+            })
+        } else {
+            None
+        };
+        Spoke {
+            a,
+            b,
+            len,
+            col: mix(c.low, c.high, val.powf(0.8)),
+            cap,
+        }
+    }
+
+    /// The glow is drawn only around bars longer than this.
+    pub fn glows(&self, len: f32) -> bool {
+        len > 4.0 * self.scale
+    }
+
+    pub fn draw_spoke(&self, p: &mut Pixels, s: &Spoke, c: &Colors) {
+        if s.len >= 0.5 {
+            if self.glows(s.len) {
+                p.line(s.a, s.b, self.bw * 1.7, s.col, 0.10, true);
             }
-            if v.peaks {
-                let pk = peaks.get(i).copied().unwrap_or(0.0) * reach;
-                if pk > len + 3.0 * v.scale {
-                    let q = (cx + dx * (r0 + pk), cy + dy * (r0 + pk));
-                    p.disc(q.0, q.1, bw * 0.45, c.fg, 0.8);
+            p.line(s.a, s.b, self.bw, s.col, 1.0, false);
+        }
+        if let Some((q, a)) = s.cap {
+            p.disc(q.0, q.1, self.bw * 0.45, c.fg, a);
+        }
+    }
+
+    pub fn draw_centre(&self, p: &mut Pixels, bass: f32, c: &Colors) {
+        // The centre glows with the bass.
+        let r = self.r0 - self.gap;
+        p.disc(self.cx, self.cy, r, Self::centre_colour(c, bass), 0.55);
+        p.ring(
+            self.cx,
+            self.cy,
+            r,
+            (1.2 * self.scale).max(1.0),
+            c.border,
+            0.9,
+        );
+    }
+}
+
+fn radial(p: &mut Pixels, v: &View, c: &Colors) {
+    let g = RadialGeo::new(p.w, p.h, v.left.len(), v.bass, v.scale);
+    g.draw_centre(p, v.bass, c);
+    for side in 0..2 {
+        let (vals, peaks) = if side == 0 {
+            (v.left, v.peaks_left)
+        } else {
+            (v.right, v.peaks_right)
+        };
+        for i in 0..v.left.len() {
+            let s = g.spoke(
+                side,
+                i,
+                vals.get(i).copied().unwrap_or(0.0),
+                peaks.get(i).copied().unwrap_or(0.0),
+                v.peaks,
+                c,
+            );
+            g.draw_spoke(p, &s, c);
+        }
+    }
+}
+
+/// Where Noir's line is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NoirGeo {
+    pub margin: i32,
+    pub cols: usize,
+    pub base: f32,
+    pub area: f32,
+    pub lw: f32,
+    pub scale: f32,
+    pub line: u32,
+    pub veil_top: u32,
+    pub veil_bottom: u32,
+    pub refl: u32,
+    pub muted: u32,
+    pub bg: u32,
+}
+
+impl NoirGeo {
+    pub fn new(w: i32, h: i32, scale: f32, c: &Colors) -> NoirGeo {
+        let margin = ((w as f32) * 0.06) as i32;
+        let veil = mix(c.bg, c.muted, 0.6);
+        NoirGeo {
+            margin,
+            cols: (w - 2 * margin).max(1) as usize,
+            base: h as f32 * 0.70,
+            area: h as f32 * 0.42,
+            lw: (1.4 * scale).max(1.0),
+            scale,
+            line: mix(c.bg, c.fg, 0.85),
+            veil_top: mix(veil, c.bg, 0.25),
+            veil_bottom: mix(veil, c.bg, 0.9),
+            refl: mix(veil, c.bg, 0.9),
+            muted: c.muted,
+            bg: c.bg,
+        }
+    }
+
+    /// Edges fade in and out so the line has no hard ends.
+    pub fn edge(&self, i: usize) -> f32 {
+        let cols = self.cols;
+        ((i.min(cols - 1 - i.min(cols - 1))) as f32 / (cols as f32 * 0.08)).min(1.0)
+    }
+
+    pub fn y(&self, val: f32) -> f32 {
+        self.base - val * self.area
+    }
+
+    /// Columns `c0..c1`: the veil under the line, the line, the reflection
+    /// and the peak. The veil and the reflection are drawn row by row (a
+    /// column walk would touch a new cache line on every pixel).
+    pub fn columns(
+        &self,
+        p: &mut Pixels,
+        c0: usize,
+        c1: usize,
+        vals: &[f32],
+        pks: &[f32],
+        peaks: bool,
+    ) {
+        let ia = (p.clip[0] - self.margin).max(c0 as i32).max(0) as usize;
+        let ib = ((p.clip[2] - self.margin).max(0) as usize)
+            .min(c1)
+            .min(vals.len());
+        if ia >= ib {
+            return;
+        }
+        let w = p.w as usize;
+        let (c0v, c1v) = (self.veil_top, self.veil_bottom);
+        // The veil, from the line down to the floor, a gradient per column.
+        let mut cols = std::mem::take(&mut p.noir);
+        cols.clear();
+        let (cy0, cy1) = (p.clip[1] as f32, p.clip[3] as f32);
+        let (mut ymin, mut ymax) = (i32::MAX, i32::MIN);
+        for i in ia..ib {
+            let y0 = self.y(vals[i]);
+            let ai = (0.24 * self.edge(i)).min(1.0) * 256.0;
+            let top = y0.max(cy0);
+            let bot = self.base.min(cy1);
+            let (ti, bi) = if bot > top && self.base > y0 && ai > 0.0 {
+                (fl(top), ce(bot).min(p.clip[3]))
+            } else {
+                (0, 0)
+            };
+            if ti < bi {
+                ymin = ymin.min(ti);
+                ymax = ymax.max(bi);
+            }
+            let inv = 256.0 / (self.base - y0).max(1.0);
+            cols.push([y0, top, bot, inv, ai, ti as f32, bi as f32, 0.0]);
+        }
+        // The veil lies on the background (the caller cleared it), so the
+        // colour of a fully covered pixel is a table lookup.
+        let bg = self.bg;
+        let kc = (0.24f32 * 256.0) as u32;
+        let key = [bg, c0v, c1v, kc];
+        if p.veil_key != key || p.veil_lut.len() != 257 {
+            p.veil_key = key;
+            p.veil_lut.clear();
+            p.veil_lut
+                .extend((0..=256u32).map(|t| blend_px(bg, blend_px(c0v, c1v, t), kc)));
+        }
+        // Row by row over the columns (a column walk would touch a new
+        // cache line on every pixel): t per column in 16.16 fixed point,
+        // one step per row. Rows outside a column's veil get the
+        // background, which they already have.
+        let mut ts = std::mem::take(&mut p.veil_t);
+        ts.clear();
+        for c in cols.iter() {
+            let [y0, _, _, inv, ai, ti, bi, _] = *c;
+            let (r0, r1) = (ti as i32 + 1, bi as i32 - 1);
+            let fast = ai as u32 == kc && r0 < r1;
+            let step = (inv * 65536.0) as i64;
+            // From row 0, so that any part of the column comes out the same.
+            let t = ((0.5 - y0) * inv * 65536.0) as i64 + ymin.max(0) as i64 * step;
+            ts.push(if fast {
+                (t, step, r0, r1)
+            } else {
+                (0, 0, 0, 0)
+            });
+        }
+        let lut = &p.veil_lut;
+        for y in ymin.max(0)..ymax {
+            let row = y as usize * w + self.margin as usize + ia;
+            let out = &mut p.px[row..row + ts.len()];
+            for (o, t) in out.iter_mut().zip(ts.iter_mut()) {
+                let inside = y >= t.2 && y < t.3;
+                let idx = if inside {
+                    (t.0 >> 16).clamp(0, 256) as usize
+                } else {
+                    257
+                };
+                debug_assert!(!inside || *o == bg, "the veil lies on the background");
+                if inside {
+                    *o = lut[idx];
+                }
+                t.0 += t.1;
+            }
+        }
+        p.veil_t = ts;
+        // The partly covered first and last rows, and the edge columns.
+        for (j, c) in cols.iter().enumerate() {
+            let [y0, top, bot, inv, ai, ti, bi, _] = *c;
+            let (ti, bi) = (ti as i32, bi as i32);
+            if ti >= bi {
+                continue;
+            }
+            let x = self.margin as usize + ia + j;
+            let k = ai as u32;
+            let colour = |y: i32| {
+                let t = ((y as f32 + 0.5 - y0) * inv).clamp(0.0, 256.0) as u32;
+                blend_px(c0v, c1v, t)
+            };
+            let edge = |p: &mut Pixels, y: i32| {
+                let cov = ((y + 1) as f32).min(bot) - (y as f32).max(top);
+                if cov > 0.0 {
+                    let kk = if cov >= 1.0 {
+                        k
+                    } else {
+                        (cov * k as f32) as u32
+                    };
+                    let i = y as usize * w + x;
+                    p.px[i] = blend_px(p.px[i], colour(y), kk);
+                }
+            };
+            edge(p, ti);
+            if bi - 1 > ti {
+                edge(p, bi - 1);
+            }
+            if k != kc {
+                for y in ti + 1..bi - 1 {
+                    let i = y as usize * w + x;
+                    p.px[i] = blend_px(p.px[i], colour(y), k);
                 }
             }
         }
+        // The line over it.
+        let line = self.line;
+        let lw = self.lw;
+        for i in ia..ib {
+            let x = self.margin + i as i32;
+            let y = self.y(vals[i]);
+            p.vspan(x, y - lw * 0.5, y + lw * 0.5, self.edge(i), |_| line);
+        }
+        // The reflection: the veil's colour at the floor, fading downward.
+        let ry = (self.base + 2.0 * self.scale) as i32;
+        let mut kmax = 0;
+        for (j, c) in cols.iter_mut().enumerate() {
+            let rh = vals[ia + j] * self.area * 0.3;
+            c[7] = rh;
+            kmax = kmax.max(ce(rh));
+        }
+        let k0 = (p.clip[1] - ry).max(0);
+        let k1 = (p.clip[3] - ry).min(kmax);
+        let refl = self.refl;
+        if p.refl_key != [bg, refl] || p.refl_lut.len() != 257 {
+            p.refl_key = [bg, refl];
+            p.refl_lut.clear();
+            p.refl_lut
+                .extend((0..=256u32).map(|k| blend_px(bg, refl, k)));
+        }
+        for (j, c) in cols.iter_mut().enumerate() {
+            // 0.9 times the edge fade, and 1 / rh.
+            c[0] = 0.9 * self.edge(ia + j);
+            c[1] = 1.0 / c[7].max(1.0);
+            c[2] = ce(c[7]) as f32;
+        }
+        for k in k0..k1 {
+            let row = (ry + k) as usize * w + self.margin as usize;
+            let kf = k as f32;
+            for (j, c) in cols.iter().enumerate() {
+                if kf >= c[2] {
+                    continue;
+                }
+                let q = 1.0 - kf * c[1];
+                let a = c[0] * q * q;
+                if a > 0.0 {
+                    let i = row + ia + j;
+                    debug_assert_eq!(p.px[i], bg, "the reflection lies on the background");
+                    p.px[i] = p.refl_lut[((a * 256.0) as u32).min(256) as usize];
+                }
+            }
+        }
+        p.noir = cols;
+        if peaks {
+            let muted = self.muted;
+            for i in ia..ib {
+                let fade = cap_alpha(pks[i] - vals[i], 0.005, 0.01);
+                if fade > 0.0 {
+                    let x = self.margin + i as i32;
+                    let py = self.y(pks[i]);
+                    p.vspan(x, py - 0.5, py + 0.5, 0.25 * self.edge(i) * fade, |_| muted);
+                }
+            }
+        }
+    }
+
+    /// Join the columns of steep slopes: a line between column `i - 1`'s
+    /// point and column `i`'s.
+    pub fn join(&self, p: &mut Pixels, i: usize, prev: f32, val: f32) {
+        let (y0, y1) = (self.y(prev), self.y(val));
+        if (y1 - y0).abs() > self.lw {
+            let edge = self.edge(i);
+            let x = (self.margin + i as i32) as f32;
+            p.line(
+                (x - 0.5, y0),
+                (x + 0.5, y1),
+                self.lw,
+                self.line,
+                edge,
+                false,
+            );
+        }
+    }
+
+    /// The curve of the bars and of the caps, one value per column.
+    pub fn curves(&self, v: &View, vals: &mut Vec<f32>, pk: &mut Vec<f32>, both: &mut Vec<f32>) {
+        let n = v.left.len();
+        both.clear();
+        both.extend((0..n).map(|i| combined(v.left, v.right, i)));
+        curve(both, self.cols, vals);
+        both.clear();
+        both.extend((0..n).map(|i| combined(v.peaks_left, v.peaks_right, i)));
+        curve(both, self.cols, pk);
     }
 }
 
 fn noir(p: &mut Pixels, v: &View, c: &Colors) {
     // One calm line over the spectrum, a soft veil under it and a faint
     // reflection: quiet enough for a lock screen.
-    let (w, h) = (p.w, p.h as f32);
-    let margin = ((w as f32) * 0.06) as i32;
-    let cols = (w - 2 * margin).max(1) as usize;
-    let base = h * 0.70;
-    let area = h * 0.42;
-    let n = v.left.len();
+    let g = NoirGeo::new(p.w, p.h, v.scale, c);
     let mut vals = std::mem::take(&mut p.col);
     let mut pk = std::mem::take(&mut p.col2);
     let mut both = std::mem::take(&mut p.col3);
-    both.clear();
-    both.extend((0..n).map(|i| combined(v.left, v.right, i)));
-    curve(&both, cols, &mut vals);
-    both.clear();
-    both.extend((0..n).map(|i| combined(v.peaks_left, v.peaks_right, i)));
-    curve(&both, cols, &mut pk);
-    let line = mix(c.bg, c.fg, 0.85);
-    let veil = mix(c.bg, c.muted, 0.6);
-    let lw = (1.4 * v.scale).max(1.0);
-    for (i, val) in vals.iter().enumerate() {
-        let x = margin + i as i32;
-        // Edges fade in and out so the line has no hard ends.
-        let edge = ((i.min(cols - 1 - i)) as f32 / (cols as f32 * 0.08)).min(1.0);
-        let y = base - val * area;
-        p.vgrad(
-            x,
-            y,
-            base,
-            0.24 * edge,
-            mix(veil, c.bg, 0.25),
-            mix(veil, c.bg, 0.9),
-        );
-        p.vspan(x, y - lw * 0.5, y + lw * 0.5, edge, |_| line);
-        // The reflection: the veil's colour at the floor, fading downward.
-        let rh = val * area * 0.3;
-        let refl = mix(veil, c.bg, 0.9);
-        for k in 0..(rh.ceil() as i32) {
-            let a = 0.9 * edge * (1.0 - k as f32 / rh.max(1.0)).powi(2);
-            p.blend(x, (base + 2.0 * v.scale) as i32 + k, refl, a);
-        }
-        if v.peaks {
-            let py = base - pk[i] * area;
-            if pk[i] > *val + 0.01 {
-                p.vspan(x, py - 0.5, py + 0.5, 0.25 * edge, |_| c.muted);
-            }
-        }
-    }
-    // Join the columns of steep slopes: a line between neighbouring points.
+    g.curves(v, &mut vals, &mut pk, &mut both);
+    g.columns(p, 0, vals.len(), &vals, &pk, v.peaks);
     for i in 1..vals.len() {
-        let (y0, y1) = (base - vals[i - 1] * area, base - vals[i] * area);
-        if (y1 - y0).abs() > lw {
-            let edge = ((i.min(cols - 1 - i)) as f32 / (cols as f32 * 0.08)).min(1.0);
-            let x = (margin + i as i32) as f32;
-            p.line((x - 0.5, y0), (x + 0.5, y1), lw, line, edge, false);
-        }
+        g.join(p, i, vals[i - 1], vals[i]);
     }
     p.col = vals;
     p.col2 = pk;

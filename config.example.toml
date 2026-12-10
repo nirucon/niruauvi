@@ -17,6 +17,11 @@ high_hz = 16000
 # Peak caps above the bars.
 peaks = true
 
+# How the bars move: calm (small movements settle slowly, beats still rise
+# at once; the default), balanced (more of the music's detail) or direct
+# (almost the analysis as it is: the least delay and the most motion).
+smoothing = "calm"
+
 # In a terminal: auto (pictures through the kitty graphics protocol when the
 # terminal answers for it, as NIRUTERM and kitty do; text otherwise), kitty
 # or text.

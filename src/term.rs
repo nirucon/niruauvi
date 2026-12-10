@@ -428,7 +428,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         if redraw {
             redraw = false;
             let started = monotonic_ns();
-            engine.step();
+            let moving = engine.step();
             let view = engine.view(1.0);
             out.clear();
             out.push_str("\x1b[?2026h");
@@ -528,6 +528,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             out.push_str("\x1b[?2026l");
             let _ = stdout.write_all(out.as_bytes());
             let _ = stdout.flush();
+            engine.schedule(moving);
             engine.traced(started, monotonic_ns());
         }
         let mut fds = vec![
@@ -542,7 +543,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
                 revents: 0,
             },
             libc::pollfd {
-                fd: engine.fd().unwrap_or(-1),
+                fd: engine.wake_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -618,7 +619,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
                 }
             }
         }
-        if fds[2].revents != 0 && engine.readable() {
+        if fds[2].revents != 0 && engine.woke() {
             redraw = true;
         }
         if engine.next_tick().is_some_and(|t| Instant::now() >= t) {

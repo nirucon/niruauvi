@@ -14,6 +14,7 @@ mod bench;
 mod config;
 mod engine;
 mod render;
+mod scene;
 mod term;
 mod window;
 
@@ -22,6 +23,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "Usage: niruauvi [--window | --terminal] [--style STYLE] [--fps N] [--size WxH]
+                [--smoothing calm|balanced|direct]
        niruauvi levels [--json]
        niruauvi daemon [--detach] [--verbose]
        niruauvi --version | --help
@@ -34,6 +36,7 @@ const USAGE: &str = "Usage: niruauvi [--window | --terminal] [--style STYLE] [--
   --style STYLE    bars, mirror, scope, radial or noir
   --fps N          pictures per second while music plays (default 60)
   --size WxH       the window's size (default 900x420)
+  --smoothing S    how the bars move: calm (default), balanced or direct
   levels           print the left and right levels once a second (with
                    --json one JSON object per line) until stopped
   daemon           the shared service (started on demand by every consumer,
@@ -98,6 +101,19 @@ fn main() -> ExitCode {
                     Some(n) if (10..=240).contains(&n) => cfg.fps = n as u8,
                     _ => {
                         eprintln!("niruauvi: --fps takes 10 to 240");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--smoothing" => {
+                i += 1;
+                match args
+                    .get(i)
+                    .and_then(|s| niruauvi_core::glide::Smoothing::parse(s))
+                {
+                    Some(s) => cfg.smoothing = s,
+                    None => {
+                        eprintln!("niruauvi: --smoothing takes calm, balanced or direct");
                         return ExitCode::from(2);
                     }
                 }

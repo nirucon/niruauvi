@@ -3,6 +3,7 @@
 //! `~/.local/state/niruauvi/style`.
 
 use crate::render::Style;
+use niruauvi_core::glide::Smoothing;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -14,6 +15,8 @@ pub struct Config {
     pub low_hz: u16,
     pub high_hz: u16,
     pub peaks: bool,
+    /// How the bars move: calm, balanced or direct.
+    pub smoothing: Smoothing,
     /// Terminal pictures: auto, kitty or text.
     pub terminal: String,
     /// The window's size in logical pixels (`--size WxH`; not in the file).
@@ -29,6 +32,7 @@ impl Default for Config {
             low_hz: 40,
             high_hz: 16000,
             peaks: true,
+            smoothing: Smoothing::Calm,
             terminal: "auto".into(),
             size: None,
         }
@@ -44,6 +48,7 @@ struct File {
     low_hz: Option<u32>,
     high_hz: Option<u32>,
     peaks: Option<bool>,
+    smoothing: Option<String>,
     terminal: Option<String>,
 }
 
@@ -104,6 +109,14 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
     if let Some(v) = f.peaks {
         c.peaks = v;
     }
+    if let Some(v) = f.smoothing {
+        match Smoothing::parse(&v) {
+            Some(s) => c.smoothing = s,
+            None => warn.push(format!(
+                "smoothing must be calm, balanced or direct, not {v:?}"
+            )),
+        }
+    }
     if let Some(v) = f.terminal {
         if matches!(v.as_str(), "auto" | "kitty" | "text") {
             c.terminal = v;
@@ -148,8 +161,11 @@ mod tests {
 
     #[test]
     fn values_are_read_and_clamped() {
-        let (c, w) = parse("style = \"noir\"\nfps = 999\nbands = 4\npeaks = false\n");
+        let (c, w) = parse(
+            "style = \"noir\"\nfps = 999\nbands = 4\npeaks = false\nsmoothing = \"direct\"\n",
+        );
         assert!(w.is_empty());
+        assert_eq!(c.smoothing, Smoothing::Direct);
         assert_eq!(c.style, Style::Noir);
         assert_eq!(c.fps, 240);
         assert_eq!(c.bands, 8);
@@ -162,6 +178,9 @@ mod tests {
         assert_eq!(c.style, Style::Bars);
         assert_eq!(w.len(), 1);
         let (_, w) = parse("colour = 1\n");
+        assert_eq!(w.len(), 1);
+        let (c, w) = parse("smoothing = \"wild\"\n");
+        assert_eq!(c.smoothing, Smoothing::Calm);
         assert_eq!(w.len(), 1);
     }
 

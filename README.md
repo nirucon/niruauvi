@@ -16,6 +16,8 @@ niruauvi                 a window from the desktop, the terminal picture in a te
 niruauvi --window        always a window
 niruauvi --terminal      always the terminal
 niruauvi --style noir    bars, mirror, scope, radial or noir
+niruauvi --smoothing balanced   calm (the default), balanced or direct
+niruauvi --size 1280x540        the window's size
 niruauvi levels --json   the left and right levels, once a second
 ```
 
@@ -63,12 +65,26 @@ updates.
   is tracked (fast up, slow down, frozen in silence) and placed at 78 % of the
   height with 42 dB below it and a soft knee above. Quiet and loud recordings
   look alike. RMS and peak levels per channel come with every frame.
-- **Motion** (in each consumer, from the real time step): a 25 ms attack,
-  gravity falls, peak caps that hold and fall, VU ballistics for the meters.
-  The Noir style moves slower.
+- **Motion** (in the window, the same as NIRUKIT 0.9.0): every frame is kept
+  with its capture time, and duplicates are dropped. A picture shows the
+  analysis as it was a short, steady delay ago (the recent largest lag plus
+  3 ms), blended between the two frames around that moment, so uneven frame
+  arrival never shows. A glide follows it: a light blur across bands, a 12 ms
+  attack, an adaptive settle (small movements settle slowly, large ones at
+  once) and gravity falls, then peak caps that hold and fall and colours
+  blended smoothly between tiers. The Noir style moves slower.
+- **Smoothing**: `smoothing = "calm"` (the default) settles small movements
+  slowly while beats still rise at once; `balanced` shows more of the music's
+  detail; `direct` is almost the analysis as it is, with the least delay and
+  the most motion. Set it in the config file or with `--smoothing`.
 - **Pacing**: the service sends each consumer its frames on absolute
-  CLOCK_MONOTONIC deadlines (a timerfd), and the window draws when a frame
-  arrives. The pictures come at an even pace without a timer in the window.
+  CLOCK_MONOTONIC deadlines (a timerfd). The window draws on its own even
+  clock (an absolute timerfd, microsecond precision) while anything moves,
+  and stops it as soon as the picture stands still.
+- **Drawing**: the window keeps its picture between frames and redraws only
+  what changed (per bar, per column group or per cell of a grid), then puts
+  only those rectangles on screen. A full HD window costs a fraction of what
+  a full repaint would; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Silence**: after a second of silence the service sends one silent frame
   and then nothing; the consumers let their bars fall and sleep. The capture
   reads 100 ms fragments after three seconds of silence and 250 ms after
