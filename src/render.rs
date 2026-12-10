@@ -843,58 +843,34 @@ impl BarsGeo {
         }
     }
 
-    /// The rows of bar `i`'s reflection that differ between bar heights
-    /// `h0` and `h1` (pixels), as row ranges into `out`: the reflection is
-    /// faint, so a small change of height leaves most rows' colour as it is.
-    pub fn reflection_changes(
-        &self,
-        i: usize,
-        h0: f32,
-        h1: f32,
-        c: &Colors,
-        out: &mut Vec<(i32, i32)>,
-    ) {
-        let (bg, refl) = (c.bg, Self::reflection(c));
-        let (x0, x1) = self.x(i);
-        let (c0, c1) = (fl(x0), ce(x1));
-        let cov = |x: i32| ((x + 1) as f32).min(x1) - (x as f32).max(x0);
-        let covs = [cov(c0), cov((c0 + 1).min(c1 - 1)), cov(c1 - 1)];
-        let ry = self.base + 2.0 * self.scale;
-        let prof = |h: f32| {
-            let rh = h * 0.32;
-            (h >= 0.5, rh, ce(rh))
-        };
-        let (p0, p1) = (prof(h0), prof(h1));
-        let level = |p: (bool, f32, i32), k: i32, c: f32| -> u32 {
-            if !p.0 || k >= p.2 {
-                return 0;
-            }
-            let a = 0.30 * (1.0 - k as f32 / p.1.max(1.0)).powi(2) * c;
-            if a > 0.0 {
-                (a * 256.0) as u32
-            } else {
-                0
-            }
-        };
-        // The reflection lies on the background.
-        let colour = |k: u32| blend_px(bg, refl, k);
-        let mut run: Option<i32> = None;
-        let kmax = p0.2.max(p1.2);
-        for k in 0..=kmax {
-            let differs = k < kmax
-                && covs
-                    .iter()
-                    .any(|&c| c > 0.0 && colour(level(p0, k, c)) != colour(level(p1, k, c)));
-            let y = (ry + k as f32) as i32;
-            match (differs, run) {
-                (true, None) => run = Some(y),
-                (false, Some(a)) => {
-                    out.push((a, y));
-                    run = None;
-                }
-                _ => {}
-            }
+    /// The reflection's opacity `k` rows under the floor, for a bar
+    /// `h` pixels high: a fixed fade from the floor down (so it changes
+    /// only near its end when the bar moves), cut at a third of the bar's
+    /// height with a soft end.
+    #[inline]
+    fn reflection_alpha(&self, k: i32, h: f32) -> f32 {
+        let kf = k as f32 + 0.5;
+        let reach = (self.area * 0.32).max(1.0);
+        let t = ((h * 0.32 - kf) / self.reflection_tail()).clamp(0.0, 1.0);
+        let q = (1.0 - kf / reach).max(0.0);
+        0.30 * q * q * t * t * (3.0 - 2.0 * t)
+    }
+
+    fn reflection_tail(&self) -> f32 {
+        24.0 * self.scale
+    }
+
+    /// The rows of bar `i`'s reflection that change when its height goes
+    /// from `h0` to `h1` (into `out`, as row ranges).
+    pub fn reflection_changes(&self, h0: f32, h1: f32, out: &mut Vec<(i32, i32)>) {
+        let (r0, r1) = (h0 * 0.32, h1 * 0.32);
+        if (h0 < 0.5 && h1 < 0.5) || r0 == r1 {
+            return;
         }
+        let ry = self.base + 2.0 * self.scale;
+        let lo = r0.min(r1) - self.reflection_tail() - 1.0;
+        let hi = r0.max(r1) + 1.0;
+        out.push((fl(ry + lo.max(0.0)) - 1, ce(ry + hi) + 1));
     }
 
     /// Bar `i`, `val` of the full height, its cap at `pk`: the body with a
@@ -912,7 +888,7 @@ impl BarsGeo {
         let refl = Self::reflection(c);
         let lut = std::mem::take(&mut p.lut);
         let r = self.radius.min(hgt * 0.5);
-        let rh = hgt * 0.32;
+        let rh = ce(hgt * 0.32);
         let ry = base + 2.0 * s;
         for x in fl(x0)..ce(x1) {
             let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
@@ -933,14 +909,14 @@ impl BarsGeo {
         let cx0 = fl(x0).max(p.clip[0]);
         let cx1 = ce(x1).min(p.clip[2]);
         let k0 = fl(p.clip[1] as f32 - ry).max(0);
-        let k1 = (ce(p.clip[3] as f32 - ry) + 1).min(ce(rh));
+        let k1 = (ce(p.clip[3] as f32 - ry) + 1).min(rh);
         let w = p.w as usize;
         for k in k0..k1 {
             let y = (ry + k as f32) as i32;
             if y < p.clip[1] || y >= p.clip[3] {
                 continue;
             }
-            let a = 0.30 * (1.0 - k as f32 / rh.max(1.0)).powi(2);
+            let a = self.reflection_alpha(k, hgt);
             for x in cx0..cx1 {
                 let cov = ((x + 1) as f32).min(x1) - (x as f32).max(x0);
                 let a = a * cov;
@@ -1337,6 +1313,11 @@ impl NoirGeo {
         self.base - val * self.area
     }
 
+    /// The soft end of the reflection, in pixels.
+    pub fn reflection_tail(&self) -> f32 {
+        6.0 * self.scale
+    }
+
     /// Columns `c0..c1`: the veil under the line, the line, the reflection
     /// and the peak. The veil and the reflection are drawn row by row (a
     /// column walk would touch a new cache line on every pixel).
@@ -1363,6 +1344,10 @@ impl NoirGeo {
         cols.clear();
         let (cy0, cy1) = (p.clip[1] as f32, p.clip[3] as f32);
         let (mut ymin, mut ymax) = (i32::MAX, i32::MIN);
+        // The veil's gradient runs from the top of the area to the floor
+        // whatever the line's height, so a moving line changes only the
+        // rows it passes.
+        let (g0, ginv) = (self.base - self.area, 256.0 / self.area.max(1.0));
         for i in ia..ib {
             let y0 = self.y(vals[i]);
             let ai = (0.24 * self.edge(i)).min(1.0) * 256.0;
@@ -1377,8 +1362,7 @@ impl NoirGeo {
                 ymin = ymin.min(ti);
                 ymax = ymax.max(bi);
             }
-            let inv = 256.0 / (self.base - y0).max(1.0);
-            cols.push([y0, top, bot, inv, ai, ti as f32, bi as f32, 0.0]);
+            cols.push([g0, top, bot, ginv, ai, ti as f32, bi as f32, 0.0]);
         }
         // The veil lies on the background (the caller cleared it), so the
         // colour of a fully covered pixel is a table lookup.
@@ -1491,20 +1475,24 @@ impl NoirGeo {
                 .extend((0..=256u32).map(|k| blend_px(bg, refl, k)));
         }
         for (j, c) in cols.iter_mut().enumerate() {
-            // 0.9 times the edge fade, and 1 / rh.
+            // 0.9 times the edge fade.
             c[0] = 0.9 * self.edge(ia + j);
-            c[1] = 1.0 / c[7].max(1.0);
             c[2] = ce(c[7]) as f32;
         }
+        let tail = self.reflection_tail();
+        let reach = (self.area * 0.3).max(1.0);
         for k in k0..k1 {
             let row = (ry + k) as usize * w + self.margin as usize;
-            let kf = k as f32;
+            let kf = k as f32 + 0.5;
+            // A fixed fade from the floor down, cut at the column's own
+            // length with a soft end.
+            let q = (1.0 - kf / reach).max(0.0);
+            let q = q * q;
             for (j, c) in cols.iter().enumerate() {
-                if kf >= c[2] {
+                if (k as f32) >= c[2] {
                     continue;
                 }
-                let q = 1.0 - kf * c[1];
-                let a = c[0] * q * q;
+                let a = c[0] * q * ((c[7] - kf) / tail).clamp(0.0, 1.0);
                 if a > 0.0 {
                     let i = row + ia + j;
                     debug_assert_eq!(p.px[i], bg, "the reflection lies on the background");

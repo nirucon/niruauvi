@@ -57,41 +57,54 @@ python3 tools/bench-median.py /tmp/bench-1 /tmp/bench-2 /tmp/bench-3
 
 ## The window, style by style (0.2.0)
 
-Measured on othala on 2026-12-10 with `tools/bench-styles.sh`: 0.1.0
-(`base`) and 0.2.0 (`new`) running at the same time on the same music, each
-in its own private Xvfb at 1920x1080, 60 pictures per second, 64 bands, one
-private PipeWire with a null sink. 14 s of music, then 12 s of silence. The
-median of three runs.
+Measured on othala on 2026-12-10 with `tools/bench-styles.sh`: 0.1.0 and
+0.2.0 running at the same time on the same music, each in its own private
+Xvfb at 1920x1080, 60 pictures per second, 64 bands, one private PipeWire
+with a null sink. 14 s of music, then 12 s of silence. The median of three
+runs (the bars rows come from three runs of their own after a last change
+to the reflection).
 
 | style | build | CPU playing (%) | frame mean / p95 (ms) | jitter p95 / p99 (ms) | jerk mean / p95 (x1000) | wake-ups/s playing / silent | CPU silent (%) |
 |---|---|---|---|---|---|---|---|
-| bars | 0.1.0 | 63.3 | 11.83 / 22.73 | 13.47 / 15.47 | 10.62 / 60.60 | 616 / 0 | 0.00 |
-| bars | 0.2.0 | 11.4 | 2.16 / 3.87 | 1.88 / 2.87 | 3.14 / 12.40 | 187 / 0 | 0.00 |
-| mirror | 0.1.0 | 59.1 | 11.32 / 19.66 | 10.13 / 11.76 | 9.91 / 59.10 | 622 / 0 | 0.00 |
-| mirror | 0.2.0 | 8.7 | 1.90 / 3.08 | 0.70 / 0.97 | 2.70 / 9.90 | 236 / 0 | 0.00 |
-| scope | 0.1.0 | 60.5 | 11.27 / 23.73 | 15.10 / 16.95 | 10.22 / 55.70 | 612 / 0 | 0.00 |
-| scope | 0.2.0 | 35.1 | 6.61 / 13.88 | 7.77 / 9.74 | 2.72 / 9.70 | 483 / 0 | 0.00 |
-| radial | 0.1.0 | 72.8 | 13.26 / 25.91 | 16.13 / 20.77 | 10.24 / 55.80 | 632 / 0 | 0.00 |
-| radial | 0.2.0 | 30.3 | 5.43 / 11.26 | 7.41 / 7.94 | 3.00 / 11.60 | 288 / 0 | 0.00 |
-| noir | 0.1.0 | 71.3 | 12.94 / 25.05 | 15.86 / 20.31 | 3.19 / 19.20 | 630 / 0 | 0.00 |
-| noir | 0.2.0 | 27.5 | 5.12 / 10.18 | 6.23 / 6.78 | 1.28 / 4.20 | 392 / 0 | 0.00 |
+| bars | 0.1.0 | 65.5 | 12.13 / 23.13 | 13.57 / 15.79 | 10.66 / 60.00 | 627 / 0 | 0.00 |
+| bars | 0.2.0 | 8.8 | 1.55 / 2.72 | 1.40 / 1.87 | 3.10 / 11.60 | 137 / 0 | 0.00 |
+| mirror | 0.1.0 | 61.7 | 11.81 / 20.15 | 10.15 / 11.66 | 10.12 / 59.90 | 624 / 0 | 0.00 |
+| mirror | 0.2.0 | 8.0 | 1.43 / 2.42 | 0.92 / 1.18 | 3.17 / 12.20 | 132 / 0 | 0.00 |
+| scope | 0.1.0 | 61.6 | 11.43 / 24.05 | 15.10 / 17.37 | 10.44 / 57.30 | 617 / 0 | 0.00 |
+| scope | 0.2.0 | 37.7 | 7.13 / 15.09 | 8.68 / 12.54 | 2.81 / 10.40 | 477 / 0 | 0.00 |
+| radial | 0.1.0 | 75.5 | 13.67 / 24.73 | 14.24 / 19.74 | 9.87 / 52.60 | 634 / 0 | 0.00 |
+| radial | 0.2.0 | 32.5 | 5.80 / 11.31 | 7.01 / 9.01 | 2.72 / 9.70 | 310 / 0 | 0.00 |
+| noir | 0.1.0 | 70.0 | 12.79 / 24.73 | 15.70 / 20.20 | 3.34 / 18.80 | 632 / 0 | 0.00 |
+| noir | 0.2.0 | 9.0 | 1.55 / 2.95 | 1.89 / 2.65 | 1.26 / 4.20 | 142 / 0 | 0.00 |
 
 - **CPU**: the window process only (the service is the same in both), in % of
   one core while music plays and in silence.
 - **Frame**: the time from the start of a picture to the end of its put on
   the X server (drawing plus the shared memory put).
 - **Jitter**: how far each interval between pictures on screen is from 1/60 s.
-- **Jerk**: the mean and p95 of the absolute second difference of every bar's height
-  between pictures (heights from 0 to 1, times 1000). Lower is calmer motion.
+- **Jerk**: the mean and p95 of the absolute second difference of every bar's
+  height between pictures (heights from 0 to 1, times 1000). Lower is calmer
+  motion.
 - **Wake-ups**: context switches of all the window's threads per second.
 
-Reading it: every style moves about three to four times more calmly
-(jerk), is smoother on screen (jitter) and costs a fraction of the CPU.
-Bars and mirror are near or under 10 % of a core at full HD; scope, radial
-and Noir still redraw large parts of the picture each frame (moving lines
-over most of the window, a moving veil) and cost about 30 %. Both builds
-share one CPU, so these numbers are somewhat higher than for one window
-alone. Silence costs nothing in either.
+Reading it:
+
+- Every style moves three to four times more calmly (jerk) and is smoother
+  on screen (jitter). Silence costs nothing in either build.
+- Bars, mirror and Noir stay under 10 % of a core at full HD. They redraw only
+  the rows that move: the bar and Noir reflections are a fixed fade from the
+  floor with a soft end, and Noir's veil gradient is fixed to the picture, so
+  a moving bar or line changes a few rows, not its whole column.
+- Scope and radial still cost about a third of a core. Every picture changes
+  most of what they show: the scope's afterglow fades over the whole lit area
+  (about a million pixels at full HD) and the radial circle breathes with the
+  bass, which moves every spoke. Halving that would mean a shorter afterglow,
+  a radial picture that no longer breathes or spokes coloured by radius,
+  which would change how they look.
+- CPU time is measured at the clock the processor runs at. With a light load
+  at 60 pictures per second the cores of the test machine stay near their
+  lowest clock (800 MHz against 4.4 GHz), so the same work takes about five
+  times longer than in `bench replay`. A busier machine shows lower numbers.
 
 Repeating it:
 
@@ -99,7 +112,10 @@ Repeating it:
 tests/pw-env.sh tools/bench-styles.sh /tmp/styles-1 base=OLD_BINARY new=target/release/niruauvi
 python3 tools/bench-styles.py /tmp/styles-1 /tmp/styles-2 /tmp/styles-3
 target/release/niruauvi bench replay /tmp/styles-1/new-bars.frames radial
+NIRUAUVI_PACE_US=16000 target/release/niruauvi bench replay /tmp/styles-1/new-bars.frames radial
 ```
 
 `bench replay` draws a recorded trace through the kept picture without a
-display and prints the drawing time and the damage per picture.
+display and prints the drawing time and the damage per picture. With
+`NIRUAUVI_PACE_US` it waits between pictures as the window does, copies the
+damage out as the put does and prints its own CPU use.

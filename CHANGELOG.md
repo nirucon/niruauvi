@@ -17,6 +17,13 @@
   changed is redrawn and put on screen; faster lines, discs and rings, the
   Noir veil from a colour table. At full HD and 60 pictures per second the
   window uses a fraction of the CPU it used (see docs/BENCHMARKS.md).
+- Bars and Noir: the floor reflection is a fixed fade from the floor down,
+  cut at a third of the bar (or line) height with a soft end, and Noir's veil
+  gradient runs from the top of the picture to the floor. Both now change only
+  near the parts that move, so a moving bar or line redraws a few rows instead
+  of its whole column.
+- The changed rectangles are joined with a bounded waste per join, so far
+  less is copied to the X server.
 - `--size WxH` for the window.
 - niruauvi-core: new `glide` module (Smoothing, History, Glide, Delay) and
   `Client::try_next` for consumers that keep every frame. Nothing removed.

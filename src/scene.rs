@@ -71,7 +71,7 @@ const GROUP: usize = 16;
 /// A scope row not drawn for this long has faded out (below one level).
 const SCOPE_SNAP: f32 = 0.3;
 /// At most this many rectangles a frame (the rest are merged).
-const MAX_AREAS: usize = 64;
+const MAX_AREAS: usize = 128;
 
 pub struct Scene {
     pub px: Pixels,
@@ -284,7 +284,7 @@ impl Scene {
                     top(ho).max(top(hn)) + g.radius + 2.0
                 };
                 self.ranges.push((fl(lo), ce(hi)));
-                g.reflection_changes(i, ho, hn, c, &mut self.ranges);
+                g.reflection_changes(ho, hn, &mut self.ranges);
             }
             if v.peaks {
                 for (h, p) in [(ho, op * g.area), (hn, pk * g.area)] {
@@ -461,27 +461,59 @@ impl Scene {
                 c0 = c1;
                 continue;
             }
-            let mut top = f32::INFINITY;
-            let mut rh = 0.0f32;
+            // The rows that change: around the line's old and new place
+            // (the veil's gradient does not move), around the peaks, and
+            // the end of the reflection.
+            self.ranges.clear();
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut plo, mut phi) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut rlo, mut rhi) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut fresh = false;
             for i in e0..e1 {
                 let (o, n) = (self.old_vals[i], vals[i]);
-                top = top.min(g.y(n)).min(g.y(o));
-                rh = rh.max(n).max(o);
+                fresh |= o.is_nan();
+                for y in [g.y(n), g.y(o)] {
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+                for r in [n, o] {
+                    rlo = rlo.min(r * g.area * 0.3);
+                    rhi = rhi.max(r * g.area * 0.3);
+                }
                 if v.peaks {
-                    top = top.min(g.y(pks[i])).min(g.y(self.old_pks[i]));
+                    for y in [g.y(pks[i]), g.y(self.old_pks[i])] {
+                        plo = plo.min(y);
+                        phi = phi.max(y);
+                    }
                 }
             }
-            let y0 = fl(top - g.lw - 3.0);
-            let y1 = ce(ry + rh * g.area * 0.3) + 2;
+            if fresh {
+                self.ranges.push((0, self.px.h));
+            } else {
+                self.ranges.push((fl(lo - g.lw - 3.0), ce(hi + g.lw + 3.0)));
+                if plo <= phi {
+                    self.ranges.push((fl(plo) - 2, ce(phi) + 2));
+                }
+                if rlo < rhi {
+                    let t = g.reflection_tail();
+                    self.ranges
+                        .push((fl(ry + (rlo - t).max(0.0)) - 2, ce(ry + rhi) + 2));
+                }
+            }
+            self.join_ranges();
             let x0 = g.margin + c0 as i32;
             let x1 = g.margin + c1 as i32;
             let (vals_r, pks_r) = (&vals, &pks);
-            self.redo(c.bg, Area { x0, y0, x1, y1 }, |p| {
-                g.columns(p, c0, c1, vals_r, pks_r, v.peaks);
-                for i in e0.max(1)..e1 {
-                    g.join(p, i, vals_r[i - 1], vals_r[i]);
-                }
-            });
+            let ranges = std::mem::take(&mut self.ranges);
+            for &(y0, y1) in &ranges {
+                self.redo(c.bg, Area { x0, y0, x1, y1 }, |p| {
+                    g.columns(p, c0, c1, vals_r, pks_r, v.peaks);
+                    for i in e0.max(1)..e1 {
+                        g.join(p, i, vals_r[i - 1], vals_r[i]);
+                    }
+                });
+            }
+            self.ranges = ranges;
             c0 = c1;
         }
         self.old_vals.copy_from_slice(&vals);
@@ -726,7 +758,7 @@ fn mark_segment(cells: &mut [u8], gw: i32, gh: i32, a: (f32, f32), b: (f32, f32)
 
 /// What one more rectangle costs, in pixels copied: a request to the X
 /// server and a pass of the shell's paint.
-const AREA_COST: i64 = 4096;
+const AREA_COST: i64 = 1024;
 
 /// Join rectangles where one request for both costs less than two, then
 /// the cheapest pairs until at most [`MAX_AREAS`] are left. The list comes
@@ -742,17 +774,21 @@ fn merge(areas: &mut Vec<Area>, w: i32, h: i32) {
         };
     }
     areas.retain(|a| !a.is_empty());
-    let cheap = |a: &Area, b: &Area, slack: i64| {
-        let u = a.union(b);
-        (u.size() <= a.size() + b.size() + slack).then_some(u)
+    // Each area with the pixels that really changed in it: a join may waste
+    // at most `slack` pixels on top of them, so joins do not snowball.
+    let mut parts: Vec<(Area, i64)> = areas.iter().map(|a| (*a, a.size())).collect();
+    let cheap = |a: &(Area, i64), b: &(Area, i64), slack: i64| {
+        let u = a.0.union(&b.0);
+        let real = a.1 + b.1;
+        (u.size() <= real + slack).then_some((u, real.min(u.size())))
     };
     // Neighbours in drawing order, then side by side.
     for pass in 0..2 {
         if pass == 1 {
-            areas.sort_unstable_by_key(|a| (a.x0, a.y0));
+            parts.sort_unstable_by_key(|a| (a.0.x0, a.0.y0));
         }
-        let mut out: Vec<Area> = Vec::with_capacity(areas.len());
-        for a in areas.iter() {
+        let mut out: Vec<(Area, i64)> = Vec::with_capacity(parts.len());
+        for a in parts.iter() {
             match out
                 .last_mut()
                 .and_then(|l| cheap(l, a, AREA_COST).map(|u| (l, u)))
@@ -761,7 +797,7 @@ fn merge(areas: &mut Vec<Area>, w: i32, h: i32) {
                 None => out.push(*a),
             }
         }
-        *areas = out;
+        parts = out;
     }
     let mut slack = AREA_COST;
     loop {
@@ -769,12 +805,12 @@ fn merge(areas: &mut Vec<Area>, w: i32, h: i32) {
         while joined {
             joined = false;
             let mut i = 0;
-            while i < areas.len() {
+            while i < parts.len() {
                 let mut j = i + 1;
-                while j < areas.len() {
-                    if let Some(u) = cheap(&areas[i], &areas[j], slack) {
-                        areas[i] = u;
-                        areas.swap_remove(j);
+                while j < parts.len() {
+                    if let Some(u) = cheap(&parts[i], &parts[j], slack) {
+                        parts[i] = u;
+                        parts.swap_remove(j);
                         joined = true;
                     } else {
                         j += 1;
@@ -783,11 +819,13 @@ fn merge(areas: &mut Vec<Area>, w: i32, h: i32) {
                 i += 1;
             }
         }
-        if areas.len() <= MAX_AREAS {
+        if parts.len() <= MAX_AREAS {
             break;
         }
         slack *= 2;
     }
+    areas.clear();
+    areas.extend(parts.iter().map(|p| p.0));
 }
 
 #[cfg(test)]

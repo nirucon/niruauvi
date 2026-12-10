@@ -327,6 +327,20 @@ fn replay(path: &str, style: &str, w: i32, h: i32) -> Result<(), String> {
     let mut areas = 0usize;
     let mut n = 0u64;
     let wave: Vec<f32> = (0..320).map(|i| (i as f32 * 0.07).sin() * 0.7).collect();
+    // NIRUAUVI_PACE_US: wait between pictures as the window does (a cold
+    // cache and a slower clock), and copy the damage out as its put does.
+    let pace = std::env::var("NIRUAUVI_PACE_US")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    let mut shm = vec![0u32; 256 * 1024];
+    let cpu = || {
+        // SAFETY: plain getrusage into a zeroed struct.
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
+        (r.ru_utime.tv_sec + r.ru_stime.tv_sec) as f64
+            + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) as f64 * 1e-6
+    };
+    let (cpu0, wall0) = (cpu(), Instant::now());
     for (k, line) in text.lines().enumerate() {
         let vals: Vec<f32> = line
             .split_whitespace()
@@ -375,6 +389,27 @@ fn replay(path: &str, style: &str, w: i32, h: i32) -> Result<(), String> {
             .sum::<u64>();
         areas += sc.damage.len();
         n += 1;
+        if let Some(us) = pace {
+            for a in &sc.damage {
+                let aw = (a.x1 - a.x0) as usize;
+                let mut o = 0;
+                for y in a.y0..a.y1 {
+                    if o + aw > shm.len() {
+                        o = 0;
+                    }
+                    let i = y as usize * w as usize + a.x0 as usize;
+                    shm[o..o + aw].copy_from_slice(&sc.px.px[i..i + aw]);
+                    o += aw;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
+    }
+    if pace.is_some() {
+        println!(
+            "  paced: {:.1} % of a core",
+            100.0 * (cpu() - cpu0) / wall0.elapsed().as_secs_f64()
+        );
     }
     let n = n.max(1);
     times.sort_by(|a, b| a.total_cmp(b));
