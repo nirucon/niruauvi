@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y pipewire pipewire-pulse wireplumber libpulse0 xvfb x11-utils imagemagick fonts-dejavu-core
+      - run: sudo apt-get update && sudo apt-get install -y pipewire pipewire-pulse wireplumber libpulse0 xvfb x11-utils x11-apps imagemagick fonts-dejavu-core
       - run: cargo build --release --locked
       - run: tests/pw-env.sh tests/service.sh target/release/niruauvi
       - run: tests/pw-env.sh tests/window.sh target/release/niruauvi :99
