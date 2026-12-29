@@ -380,7 +380,7 @@ fn copy_rgb(px: &[u32], w: i32, a: &Area, rgb: &mut [u8]) {
     }
 }
 
-/// The frames for the terminal: four files in /dev/shm used in turn and
+/// The frames for the terminal: four files in memory used in turn and
 /// written over in place (t=f, which the terminal reads and leaves). A new
 /// file per frame (t=t, deleted by the terminal) made the kernel allocate
 /// and clear its memory every frame: 1 to 3 ms of the frame. They are
@@ -393,11 +393,13 @@ struct Frames {
 
 impl Frames {
     fn new() -> Frames {
-        let dir = if std::path::Path::new("/dev/shm").is_dir() {
-            std::path::PathBuf::from("/dev/shm")
-        } else {
-            std::env::temp_dir()
-        };
+        // Memory, not disk: the user's runtime folder (private, a tmpfs),
+        // else /dev/shm. (Terminals may refuse to read files under /dev.)
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|d| d.is_absolute() && d.is_dir())
+            .or_else(|| Some(std::path::PathBuf::from("/dev/shm")).filter(|d| d.is_dir()))
+            .unwrap_or_else(std::env::temp_dir);
         Frames {
             dir,
             files: (0..4).map(|_| None).collect(),
