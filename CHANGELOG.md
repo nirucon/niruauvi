@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- The terminal picture (kitty graphics, in NIRUTERM and kitty) is as sharp
+  as the window: it has the terminal's own pixel size, up to about full HD
+  (1920x1080 pixels; a larger terminal gets a full HD picture of the same
+  shape that the terminal enlarges), with lines as thick on screen as in the
+  window. It was half the cell resolution and at most 640x400.
+- It runs at the configured frame rate (`fps`, 60 by default); it was held
+  to 30.
+- Like the window it keeps the picture between frames: only what moved is
+  drawn and copied into the frame, and nothing is sent while nothing moves.
+- It fills the whole terminal in NIRUTERM (with the NIRUTERM release after
+  0.7.1, which stretches a picture to the columns and rows it is given, as
+  kitty does), also right after a resize.
+
 ## 0.3.0 (2026-12-12)
 
 Nirufont via NIRUKIT 0.11.0; old fonts remain the fallback. The text is

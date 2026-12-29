@@ -6,7 +6,8 @@
 
 use crate::config::{self, Config};
 use crate::engine::{monotonic_ns, Engine};
-use crate::render::{self, mix, Colors, Pixels, Style};
+use crate::render::{mix, Colors, Style};
+use crate::scene::{Area, Scene};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -359,6 +360,50 @@ fn text_noir(g: &mut Grid, l: &[f32], r: &[f32], c: &Colors, scratch: &mut [Vec<
     }
 }
 
+/// Copy the area `a` of a `w` pixels wide picture into the RGB frame.
+fn copy_rgb(px: &[u32], w: i32, a: &Area, rgb: &mut [u8]) {
+    let (x0, x1) = (a.x0.max(0) as usize, a.x1.min(w).max(0) as usize);
+    if x1 <= x0 {
+        return;
+    }
+    let w = w as usize;
+    for y in a.y0.max(0) as usize..a.y1.max(0) as usize {
+        let (Some(src), Some(dst)) = (
+            px.get(y * w + x0..y * w + x1),
+            rgb.get_mut((y * w + x0) * 3..(y * w + x1) * 3),
+        ) else {
+            break;
+        };
+        for (d, p) in dst.chunks_exact_mut(3).zip(src) {
+            d.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+    }
+}
+
+/// At most this many pixels per picture: about full HD, which the window
+/// draws at 60 frames a second in a few percent of a core. A larger
+/// terminal gets the same picture enlarged (smoothly, by the terminal).
+const MAX_PIXELS: usize = 1920 * 1080;
+
+/// The picture for the kitty graphics protocol: the terminal's own pixel
+/// size (sharp in every window), scaled down to `MAX_PIXELS` when larger,
+/// and the drawing scale that keeps lines and gaps as thick on screen as in
+/// the window. The terminal stretches it to exactly its columns and rows.
+fn picture_size(sz: Size) -> (i32, i32, f32) {
+    let (pw, ph) = if sz.xpx > 0 && sz.ypx > 0 {
+        (sz.xpx, sz.ypx)
+    } else {
+        // A terminal that does not tell its pixel size: typical cells.
+        (sz.cols * 9, sz.rows * 18)
+    };
+    let k = (MAX_PIXELS as f32 / (pw * ph).max(1) as f32)
+        .sqrt()
+        .min(1.0);
+    let w = ((pw as f32 * k) as i32).max(32);
+    let h = ((ph as f32 * k) as i32).max(16);
+    (w, h, (w as f32 / pw as f32).max(0.5))
+}
+
 fn base64(data: &[u8], out: &mut String) {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for c in data.chunks(3) {
@@ -387,11 +432,9 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         "text" => false,
         _ => kitty_supported(),
     };
-    let mut cfg = cfg.clone();
-    if kitty {
-        // Pictures through a file per frame: 30 per second is plenty.
-        cfg.fps = cfg.fps.min(30);
-    }
+    // Pictures go at the configured rate too (60 by default): a frame is one
+    // small file and NIRUTERM draws it straight onto its window.
+    let cfg = cfg.clone();
     let mut engine = Engine::new(&cfg, cfg.style);
     let mut p = [0i32; 2];
     // SAFETY: pipe2 into a valid array; handlers only write one byte.
@@ -411,7 +454,9 @@ pub fn run(cfg: &Config) -> Result<(), String> {
     let mut grid = Grid::new(sz.cols, sz.rows);
     let mut shown = Grid::new(sz.cols, sz.rows);
     let mut first = true;
-    let mut pixels = Pixels::new(1, 1);
+    // The picture is kept between frames: only what moved is drawn and
+    // copied into the RGB frame (as the window does).
+    let mut scene = Scene::new();
     let mut rgb: Vec<u8> = Vec::new();
     let mut out = String::with_capacity(64 * 1024);
     let mut scratch: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
@@ -430,27 +475,35 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             let started = monotonic_ns();
             let moving = engine.step();
             let view = engine.view(1.0);
+            let (mut glowing, mut send) = (false, false);
             out.clear();
             out.push_str("\x1b[?2026h");
             if kitty {
-                // Half the cell resolution: the terminal scales it up smoothly.
-                let cw = if sz.xpx > 0 { sz.xpx / sz.cols } else { 9 };
-                let ch = if sz.ypx > 0 { sz.ypx / sz.rows } else { 18 };
-                let mut w = (sz.cols * cw / 2).max(32) as i32;
-                let mut h = (sz.rows * ch / 2).max(16) as i32;
-                let k = (640.0 / w as f32).min(400.0 / h as f32).min(1.0);
-                w = (w as f32 * k) as i32;
-                h = (h as f32 * k) as i32;
-                pixels.resize(w, h);
+                let (w, h, scale) = picture_size(sz);
+                let resized = (scene.px.w, scene.px.h) != (w, h);
+                if resized {
+                    scene.resize(w, h);
+                }
                 let v = crate::render::View {
-                    scale: (w as f32 / 640.0).max(0.5),
+                    scale: scale * nirukit::look::scale(),
                     ..view
                 };
-                render::draw(&mut pixels, engine.style, &v, &colors);
-                rgb.clear();
-                for px in &pixels.px {
-                    rgb.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
+                glowing = scene.draw(engine.style, &v, &colors);
+                let all = [Area {
+                    x0: 0,
+                    y0: 0,
+                    x1: w,
+                    y1: h,
+                }];
+                let damage: &[Area] = if resized { &all } else { &scene.damage };
+                rgb.resize((w * h) as usize * 3, 0);
+                for a in damage {
+                    copy_rgb(&scene.px.px, w, a, &mut rgb);
                 }
+                send = first || !damage.is_empty();
+            }
+            if kitty && send {
+                let (w, h) = (scene.px.w, scene.px.h);
                 // A file the terminal reads and deletes (t=t). The name holds
                 // the protocol's marker so terminals accept it.
                 frame_no += 1;
@@ -466,8 +519,9 @@ pub fn run(cfg: &Config) -> Result<(), String> {
                         "\x1b[H\x1b_Ga=T,f=24,t=t,s={w},v={h},i=7,p=1,c={},r={},q=2,C=1;{b64}\x1b\\",
                         sz.cols, sz.rows
                     ));
+                    first = false;
                 }
-            } else {
+            } else if !kitty {
                 grid.clear();
                 match engine.style {
                     Style::Bars | Style::Radial => text_bars(
@@ -528,7 +582,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             out.push_str("\x1b[?2026l");
             let _ = stdout.write_all(out.as_bytes());
             let _ = stdout.flush();
-            engine.schedule(moving);
+            engine.schedule(moving || glowing);
             engine.traced(started, monotonic_ns());
         }
         let mut fds = vec![
@@ -678,6 +732,46 @@ mod tests {
         s.clear();
         base64(b"ab", &mut s);
         assert_eq!(s, "YWI=");
+    }
+
+    fn sized(cols: usize, rows: usize, xpx: usize, ypx: usize) -> Size {
+        Size {
+            cols,
+            rows,
+            xpx,
+            ypx,
+        }
+    }
+
+    #[test]
+    fn the_picture_has_the_terminals_pixels_up_to_full_hd() {
+        // A normal window: its own pixels, drawn at the window's scale.
+        assert_eq!(picture_size(sized(100, 30, 900, 540)), (900, 540, 1.0));
+        // A 3440x1440 window: about full HD with the same shape, and thinner
+        // lines in the picture so they are as thick on screen.
+        let (w, h, s) = picture_size(sized(382, 80, 3440, 1440));
+        assert!(w * h <= (MAX_PIXELS as i32), "{w}x{h}");
+        assert!(w * h > (MAX_PIXELS as i32) * 9 / 10, "{w}x{h}");
+        assert!(((w as f32 / h as f32) - 3440.0 / 1440.0).abs() < 0.01);
+        assert!((s - w as f32 / 3440.0).abs() < 0.001, "{s}");
+        // No pixel size from the terminal: typical cells.
+        assert_eq!(picture_size(sized(80, 24, 0, 0)), (720, 432, 1.0));
+    }
+
+    #[test]
+    fn only_the_damaged_area_is_copied_into_the_rgb_frame() {
+        let px = vec![0x112233u32; 4 * 3];
+        let mut rgb = vec![0u8; 4 * 3 * 3];
+        let a = Area {
+            x0: 1,
+            y0: 1,
+            x1: 3,
+            y1: 9,
+        };
+        copy_rgb(&px, 4, &a, &mut rgb);
+        let lit: Vec<usize> = (0..12).filter(|i| rgb[i * 3] != 0).collect();
+        assert_eq!(lit, vec![5, 6, 9, 10]);
+        assert_eq!(&rgb[15..18], &[0x11, 0x22, 0x33]);
     }
 
     #[test]

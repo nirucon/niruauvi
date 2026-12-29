@@ -47,7 +47,12 @@ open. Settings live in `~/.config/niruauvi/config.toml`; see
   motion, quiet colours: made for the lock screen.
 
 In a terminal that shows kitty graphics (NIRUTERM, kitty) the same pictures
-are drawn. Elsewhere the text picture uses eighths of a cell for the bars,
+are drawn, filling the whole terminal at the configured frame rate (60 by
+default). The picture has the terminal's own pixels up to about full HD; a
+larger window (a 3440x1440 screen) gets a full HD picture that the terminal
+enlarges smoothly. Only what moved is drawn, and a resized terminal is filled
+again at once. NIRUTERM needs the release after 0.7.1 for this (older ones
+draw the picture small in the corner). Elsewhere the text picture uses eighths of a cell for the bars,
 halves for the mirror and braille dots for the scope and the Noir line, in
 24-bit colour, writing only the cells that changed inside synchronized
 updates.
