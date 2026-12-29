@@ -619,7 +619,7 @@ impl Seg {
             uy,
             len,
             side: (uy.abs() > 1e-6).then(|| (ux / uy, 1.0 / uy.abs())),
-            ends: (ux.abs() > 1e-6).then(|| (uy / ux, 1.0 / ux)),
+            ends: (ux.abs() > 1e-6).then_some((uy / ux, 1.0 / ux)),
         }
     }
 
