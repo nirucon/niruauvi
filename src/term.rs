@@ -380,6 +380,69 @@ fn copy_rgb(px: &[u32], w: i32, a: &Area, rgb: &mut [u8]) {
     }
 }
 
+/// The frames for the terminal: four files in /dev/shm used in turn and
+/// written over in place (t=f, which the terminal reads and leaves). A new
+/// file per frame (t=t, deleted by the terminal) made the kernel allocate
+/// and clear its memory every frame: 1 to 3 ms of the frame. They are
+/// removed when NIRUAUVI ends.
+struct Frames {
+    dir: std::path::PathBuf,
+    files: Vec<Option<(String, std::fs::File)>>,
+    next: usize,
+}
+
+impl Frames {
+    fn new() -> Frames {
+        let dir = if std::path::Path::new("/dev/shm").is_dir() {
+            std::path::PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        Frames {
+            dir,
+            files: (0..4).map(|_| None).collect(),
+            next: 0,
+        }
+    }
+
+    /// Write `data` into the next file; its path, or None on an error.
+    fn write(&mut self, data: &[u8]) -> Option<String> {
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        let k = self.next;
+        self.next = (k + 1) % self.files.len();
+        if self.files[k].is_none() {
+            // The name holds the protocol's marker, as kitty's own files do.
+            let path = self.dir.join(format!(
+                "niruauvi-tty-graphics-protocol-{}-{k}.rgb",
+                std::process::id()
+            ));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .ok()?;
+            self.files[k] = Some((path.to_string_lossy().into_owned(), file));
+        }
+        let (path, file) = self.files[k].as_ref()?;
+        if file.metadata().ok()?.len() != data.len() as u64 {
+            file.set_len(data.len() as u64).ok()?;
+        }
+        file.write_all_at(data, 0).ok()?;
+        Some(path.clone())
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        for (path, _) in self.files.iter().flatten() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// At most this many pixels per picture: about full HD, which the window
 /// draws at 60 frames a second in a few percent of a core. A larger
 /// terminal gets the same picture enlarged (smoothly, by the terminal).
@@ -460,15 +523,9 @@ pub fn run(cfg: &Config) -> Result<(), String> {
     let mut rgb: Vec<u8> = Vec::new();
     let mut out = String::with_capacity(64 * 1024);
     let mut scratch: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
-    // Terminals read t=t files only from a temporary folder.
-    let shm_dir = if std::path::Path::new("/dev/shm").is_dir() {
-        std::path::PathBuf::from("/dev/shm")
-    } else {
-        std::env::temp_dir()
-    };
+    let mut frames = Frames::new();
     let mut quit = false;
     let mut redraw = true;
-    let mut frame_no = 0u64;
     while !quit {
         if redraw {
             redraw = false;
@@ -504,19 +561,11 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             }
             if kitty && send {
                 let (w, h) = (scene.px.w, scene.px.h);
-                // A file the terminal reads and deletes (t=t). The name holds
-                // the protocol's marker so terminals accept it.
-                frame_no += 1;
-                let path = shm_dir.join(format!(
-                    "niruauvi-tty-graphics-protocol-{}-{}.rgb",
-                    std::process::id(),
-                    frame_no % 4
-                ));
-                if std::fs::write(&path, &rgb).is_ok() {
+                if let Some(path) = frames.write(&rgb) {
                     let mut b64 = String::new();
-                    base64(path.to_string_lossy().as_bytes(), &mut b64);
+                    base64(path.as_bytes(), &mut b64);
                     out.push_str(&format!(
-                        "\x1b[H\x1b_Ga=T,f=24,t=t,s={w},v={h},i=7,p=1,c={},r={},q=2,C=1;{b64}\x1b\\",
+                        "\x1b[H\x1b_Ga=T,f=24,t=f,s={w},v={h},i=7,p=1,c={},r={},q=2,C=1;{b64}\x1b\\",
                         sz.cols, sz.rows
                     ));
                     first = false;
@@ -772,6 +821,22 @@ mod tests {
         let lit: Vec<usize> = (0..12).filter(|i| rgb[i * 3] != 0).collect();
         assert_eq!(lit, vec![5, 6, 9, 10]);
         assert_eq!(&rgb[15..18], &[0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn frames_are_written_in_place_in_turn_and_removed_at_the_end() {
+        let mut f = Frames::new();
+        f.dir = std::env::temp_dir();
+        let a = f.write(&[1, 2, 3]).unwrap();
+        let paths: Vec<String> = (0..3).map(|_| f.write(&[4; 6]).unwrap()).collect();
+        assert!(!paths.contains(&a));
+        // The fifth frame goes into the first file again, at its new size.
+        assert_eq!(f.write(&[9; 6]).unwrap(), a);
+        assert_eq!(std::fs::read(&a).unwrap(), vec![9; 6]);
+        assert!(a.contains("tty-graphics-protocol"));
+        drop(f);
+        assert!(!std::path::Path::new(&a).exists());
+        assert!(paths.iter().all(|p| !std::path::Path::new(p).exists()));
     }
 
     #[test]

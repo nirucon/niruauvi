@@ -11,6 +11,10 @@
   to 30.
 - Like the window it keeps the picture between frames: only what moved is
   drawn and copied into the frame, and nothing is sent while nothing moves.
+- The frames go through four files in /dev/shm written over in place (the
+  terminal reads them with `t=f`) instead of a new file per frame, and the
+  files are removed when NIRUAUVI ends. Before, the frames the terminal had
+  not read yet were left behind in /dev/shm.
 - It fills the whole terminal in NIRUTERM (with the NIRUTERM release after
   0.7.1, which stretches a picture to the columns and rows it is given, as
   kitty does), also right after a resize.
