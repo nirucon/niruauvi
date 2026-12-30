@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-29)
 
 - The terminal picture (kitty graphics, in NIRUTERM and kitty) is as sharp
   as the window: it has the terminal's own pixel size, up to about full HD
@@ -16,9 +16,9 @@
   them with `t=f`) instead of a new file in /dev/shm per frame, and the
   files are removed when NIRUAUVI ends. Before, the frames the terminal had
   not read yet were left behind in /dev/shm.
-- It fills the whole terminal in NIRUTERM (with the NIRUTERM release after
-  0.7.1, which stretches a picture to the columns and rows it is given, as
-  kitty does), also right after a resize.
+- It fills the whole terminal in NIRUTERM (with NIRUTERM 0.8.0, which
+  stretches a picture to the columns and rows it is given, as kitty does),
+  also right after a resize.
 
 ## 0.3.0 (2026-12-12)
 
